@@ -16663,7 +16663,34 @@ window.updateCameraSensitivity=function(v){
   const botOn=botEnabled.value==='yes';
   if(typeof battleConfig!=='undefined'){battleConfig.money=Number($('room-money').value);battleConfig.playerColor=chosen.playerColor;battleConfig.playerFlagCode=chosen.playerColorFlag.replace('flag:','');battleConfig.playerColorName=colors.find(c=>c[2]===chosen.playerColor)?.[0]||'PLAYER';if(botOn){battleConfig.enemyColor=chosen.botColor;battleConfig.enemyFlagCode=chosen.botColorFlag.replace('flag:','');battleConfig.enemyColorName=colors.find(c=>c[2]===chosen.botColor)?.[0]||'BOT';battleConfig.bot=Number($('room-bot-number').value)||1;battleConfig.botNumber=Number($('room-bot-number').value)||1;battleConfig.botEnabled=true;}else{battleConfig.bot='none';battleConfig.botNumber=0;battleConfig.botEnabled=false;}}
   $('room-setup-overlay').classList.remove('show');$('room-setup-overlay').setAttribute('aria-hidden','true');$('room-loading-overlay').classList.add('show');$('room-loading-overlay').setAttribute('aria-hidden','false');
-  let progress=0;showSlide();$('room-loading-fill').style.width='0%';$('room-load-label').textContent='DEPLOYING FORCES... 0%';const timer=setInterval(()=>{progress=Math.min(100,progress+1);$('room-loading-fill').style.width=progress+'%';$('room-load-label').textContent='DEPLOYING FORCES... '+progress+'%';if(progress%20===0)showSlide();if(progress>=100){clearInterval(timer);$('room-loading-overlay').classList.remove('show');$('room-loading-overlay').setAttribute('aria-hidden','true');try{if(typeof beginConfiguredGame==='function')beginConfiguredGame();else{ $('settings-modal').style.display='none';$('ui-overlay').style.display='block';}}catch(err){console.error(err);$('settings-modal').style.display='none';$('ui-overlay').style.display='block';}}},150);
+  // Match-entry loading: play the intro voice only after the player presses START.
+  const matchAudio=document.getElementById('intro-voice-audio')||new Audio('sounds/intro-voice.mp3');
+  matchAudio.id='intro-voice-audio';matchAudio.preload='auto';matchAudio.loop=false;
+  let matchStarted=false,matchFrame=0,slideClock=0;
+  showSlide();$('room-loading-fill').style.width='0%';$('room-load-label').textContent='DEPLOYING FORCES... 0%';
+  function finishMatchLoading(){
+   if(matchStarted)return;matchStarted=true;
+   if(matchFrame)cancelAnimationFrame(matchFrame);
+   $('room-loading-fill').style.width='100%';$('room-load-label').textContent='DEPLOYING FORCES... 100%';
+   matchAudio.removeEventListener('ended',finishMatchLoading);matchAudio.removeEventListener('error',finishMatchLoading);
+   $('room-loading-overlay').classList.remove('show');$('room-loading-overlay').setAttribute('aria-hidden','true');
+   try{if(typeof beginConfiguredGame==='function')beginConfiguredGame();else{$('settings-modal').style.display='none';$('ui-overlay').style.display='block';}}
+   catch(err){console.error(err);$('settings-modal').style.display='none';$('ui-overlay').style.display='block';}
+  }
+  function updateMatchLoading(){
+   if(matchStarted)return;
+   const duration=Number.isFinite(matchAudio.duration)&&matchAudio.duration>0?matchAudio.duration:8;
+   const pct=matchAudio.paused?0:Math.min(99,matchAudio.currentTime/duration*100);
+   $('room-loading-fill').style.width=pct.toFixed(1)+'%';$('room-load-label').textContent='DEPLOYING FORCES... '+Math.floor(pct)+'%';
+   if(Date.now()-slideClock>3500){showSlide();slideClock=Date.now();}
+   matchFrame=requestAnimationFrame(updateMatchLoading);
+  }
+  matchAudio.addEventListener('ended',finishMatchLoading,{once:true});
+  matchAudio.addEventListener('error',finishMatchLoading,{once:true});
+  try{if(typeof stopPreGameMusic==='function')stopPreGameMusic();matchAudio.currentTime=0;const playResult=matchAudio.play();
+   if(playResult&&typeof playResult.then==='function')playResult.then(()=>{updateMatchLoading();}).catch(()=>{finishMatchLoading();});
+   else updateMatchLoading();
+  }catch(err){finishMatchLoading();}
  };
  // Replace the two legacy buttons and remove the old globe intro permanently.
  const start=$('start-btn'),sound=$('sound-settings-btn');
@@ -16679,80 +16706,20 @@ window.updateCameraSensitivity=function(v){
  const bootImages=['images/loading1.jpg','images/loading2.jpg','images/loading3.jpg'];let bootIndex=0;const bootImg=document.getElementById('boot-loading-image');
  function setBootImage(){if(!bootImg)return;let tries=0;while(tries<bootImages.length){bootImg.src=bootImages[bootIndex];bootImg.dataset.failed='';bootIndex=(bootIndex+1)%bootImages.length;tries++;break;}}
  bootImg.onerror=()=>{bootImg.style.display='none';};setBootImage();const bootSlideTimer=setInterval(()=>{if(!document.getElementById('boot-loading-overlay')){clearInterval(bootSlideTimer);return;}setBootImage();},3500);
- // Match the opening loading animation to intro-voice.mp3.
- // The loading screen stays visible until the audio finishes (about 8 seconds).
- let introAudio = document.getElementById('intro-voice-audio');
- if (!introAudio) {
-   introAudio = document.createElement('audio');
-   introAudio.id = 'intro-voice-audio';
-   introAudio.src = 'sounds/intro-voice.mp3';
-   introAudio.preload = 'auto';
-   introAudio.playsInline = true;
-   document.body.appendChild(introAudio);
- }
- let audioStarted = false, loadingFinished = false, progressFrame = 0;
- try { if (typeof stopPreGameMusic === 'function') stopPreGameMusic(); } catch(e) {}
-
- function finishBootLoading() {
-   if (loadingFinished) return;
-   loadingFinished = true;
-   if (progressFrame) cancelAnimationFrame(progressFrame);
-   const fill = document.getElementById('boot-loading-fill');
-   if (fill) fill.style.width = '100%';
-   load.remove();
-   const menu = $('settings-modal');
-   if (menu) menu.style.display = 'flex';
-   document.body.classList.remove('waiting-menu-active');
-   // Start the normal menu soundtrack only after the intro track has ended.
-   try { if (typeof startPreGameMusic === 'function') startPreGameMusic(); } catch(e) {}
- }
-
- function updateBootProgress() {
-   if (loadingFinished || !audioStarted) return;
-   const fill = document.getElementById('boot-loading-fill');
-   const duration = Number.isFinite(introAudio.duration) && introAudio.duration > 0
-     ? introAudio.duration : 8;
-   const progress = Math.min(99, (introAudio.currentTime / duration) * 100);
-   if (fill) fill.style.width = progress.toFixed(1) + '%';
-   progressFrame = requestAnimationFrame(updateBootProgress);
- }
-
- function startIntroLoadingAudio() {
-   if (audioStarted || loadingFinished || !introAudio) return;
-   try {
-     if (typeof unlockGameAudio === 'function') unlockGameAudio();
-     introAudio.loop = false;
-     introAudio.currentTime = 0;
-     const playPromise = introAudio.play();
-     if (playPromise && typeof playPromise.then === 'function') {
-       playPromise.then(() => {
-         audioStarted = true;
-         updateBootProgress();
-       }).catch(() => {
-         // Mobile browsers require a real user gesture before sound can play.
-       });
-     } else {
-       audioStarted = true;
-       updateBootProgress();
-     }
-   } catch(e) {}
- }
-
- if (introAudio) {
-   introAudio.addEventListener('ended', finishBootLoading, { once: true });
-   introAudio.addEventListener('error', () => {
-     // Do not leave the game stuck on the loading screen if the MP3 is missing.
-     setTimeout(finishBootLoading, 1200);
-   }, { once: true });
-   introAudio.load();
- }
- load.addEventListener('pointerdown', startIntroLoadingAudio, { passive: true });
- document.addEventListener('pointerdown', startIntroLoadingAudio, { once: true, passive: true });
- document.addEventListener('touchstart', startIntroLoadingAudio, { once: true, passive: true });
- document.addEventListener('click', startIntroLoadingAudio, { once: true });
- startIntroLoadingAudio();
- // Safety fallback if the audio asset cannot be loaded at all.
- setTimeout(() => { if (!audioStarted && !loadingFinished && introAudio && introAudio.error) finishBootLoading(); }, 5000);
+ // Initial app opening is separate from the match-entry intro audio.
+ // Keep the startup screen brief; intro-voice.mp3 is reserved for entering a match.
+ let bootProgress=0;
+ const bootFill=document.getElementById('boot-loading-fill');
+ const bootTimer=setInterval(()=>{
+   bootProgress=Math.min(100,bootProgress+4);
+   if(bootFill)bootFill.style.width=bootProgress+'%';
+   if(bootProgress>=100){
+     clearInterval(bootTimer);load.remove();
+     const menu=$('settings-modal');if(menu)menu.style.display='flex';
+     document.body.classList.remove('waiting-menu-active');
+     try{if(typeof startPreGameMusic==='function')startPreGameMusic();}catch(e){}
+   }
+ },45);
 })();
 </script>
 
@@ -16762,7 +16729,7 @@ window.updateCameraSensitivity=function(v){
 
 
 
-<!-- intro-voice.mp3 audio element is created by the boot loader before playback. -->
+<!-- intro-voice.mp3 is played only during match-entry loading. -->
 
 
 <!-- ===== JAVASCRIPT SECTION: MENU BACKGROUND SLIDESHOW ===== -->
@@ -17197,7 +17164,7 @@ window.updateCameraSensitivity=function(v){
 
 
 
-<!-- ===== INTRO VOICE IS PLAYED DURING INITIAL LOADING ===== -->
+<!-- ===== INTRO VOICE IS PLAYED DURING MATCH-ENTRY LOADING ===== -->
 <script id="intro-voice-on-match-start">
 /* Playback is controlled by the boot-loading screen above.
    Keep this script intentionally inactive to prevent a second playback at match start. */
