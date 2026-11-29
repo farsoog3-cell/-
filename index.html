@@ -16679,17 +16679,80 @@ window.updateCameraSensitivity=function(v){
  const bootImages=['images/loading1.jpg','images/loading2.jpg','images/loading3.jpg'];let bootIndex=0;const bootImg=document.getElementById('boot-loading-image');
  function setBootImage(){if(!bootImg)return;let tries=0;while(tries<bootImages.length){bootImg.src=bootImages[bootIndex];bootImg.dataset.failed='';bootIndex=(bootIndex+1)%bootImages.length;tries++;break;}}
  bootImg.onerror=()=>{bootImg.style.display='none';};setBootImage();const bootSlideTimer=setInterval(()=>{if(!document.getElementById('boot-loading-overlay')){clearInterval(bootSlideTimer);return;}setBootImage();},3500);
- // Try to begin the loading music immediately. Mobile browsers may block autoplay;
- // the first user touch/click retries playback inside the browser's allowed gesture.
- try { if (typeof startPreGameMusic === 'function') startPreGameMusic(); } catch(e) {}
- const startLoadingMusicFromGesture = () => {
-   try { if (typeof unlockGameAudio === 'function') unlockGameAudio(); if (typeof startPreGameMusic === 'function') startPreGameMusic(); } catch(e) {}
- };
- load.addEventListener('pointerdown', startLoadingMusicFromGesture, {passive:true});
- document.addEventListener('pointerdown', startLoadingMusicFromGesture, {once:true, passive:true});
- document.addEventListener('touchstart', startLoadingMusicFromGesture, {once:true, passive:true});
- document.addEventListener('click', startLoadingMusicFromGesture, {once:true});
- let p=0;const boot=setInterval(()=>{p=Math.min(100,p+4);const f=$('boot-loading-fill');if(f)f.style.width=p+'%';if(p>=100){clearInterval(boot);load.remove();$('settings-modal').style.display='flex';document.body.classList.remove('waiting-menu-active');try{if(typeof startPreGameMusic==='function')startPreGameMusic();}catch(e){} }},45);
+ // Match the opening loading animation to intro-voice.mp3.
+ // The loading screen stays visible until the audio finishes (about 8 seconds).
+ let introAudio = document.getElementById('intro-voice-audio');
+ if (!introAudio) {
+   introAudio = document.createElement('audio');
+   introAudio.id = 'intro-voice-audio';
+   introAudio.src = 'sounds/intro-voice.mp3';
+   introAudio.preload = 'auto';
+   introAudio.playsInline = true;
+   document.body.appendChild(introAudio);
+ }
+ let audioStarted = false, loadingFinished = false, progressFrame = 0;
+ try { if (typeof stopPreGameMusic === 'function') stopPreGameMusic(); } catch(e) {}
+
+ function finishBootLoading() {
+   if (loadingFinished) return;
+   loadingFinished = true;
+   if (progressFrame) cancelAnimationFrame(progressFrame);
+   const fill = document.getElementById('boot-loading-fill');
+   if (fill) fill.style.width = '100%';
+   load.remove();
+   const menu = $('settings-modal');
+   if (menu) menu.style.display = 'flex';
+   document.body.classList.remove('waiting-menu-active');
+   // Start the normal menu soundtrack only after the intro track has ended.
+   try { if (typeof startPreGameMusic === 'function') startPreGameMusic(); } catch(e) {}
+ }
+
+ function updateBootProgress() {
+   if (loadingFinished || !audioStarted) return;
+   const fill = document.getElementById('boot-loading-fill');
+   const duration = Number.isFinite(introAudio.duration) && introAudio.duration > 0
+     ? introAudio.duration : 8;
+   const progress = Math.min(99, (introAudio.currentTime / duration) * 100);
+   if (fill) fill.style.width = progress.toFixed(1) + '%';
+   progressFrame = requestAnimationFrame(updateBootProgress);
+ }
+
+ function startIntroLoadingAudio() {
+   if (audioStarted || loadingFinished || !introAudio) return;
+   try {
+     if (typeof unlockGameAudio === 'function') unlockGameAudio();
+     introAudio.loop = false;
+     introAudio.currentTime = 0;
+     const playPromise = introAudio.play();
+     if (playPromise && typeof playPromise.then === 'function') {
+       playPromise.then(() => {
+         audioStarted = true;
+         updateBootProgress();
+       }).catch(() => {
+         // Mobile browsers require a real user gesture before sound can play.
+       });
+     } else {
+       audioStarted = true;
+       updateBootProgress();
+     }
+   } catch(e) {}
+ }
+
+ if (introAudio) {
+   introAudio.addEventListener('ended', finishBootLoading, { once: true });
+   introAudio.addEventListener('error', () => {
+     // Do not leave the game stuck on the loading screen if the MP3 is missing.
+     setTimeout(finishBootLoading, 1200);
+   }, { once: true });
+   introAudio.load();
+ }
+ load.addEventListener('pointerdown', startIntroLoadingAudio, { passive: true });
+ document.addEventListener('pointerdown', startIntroLoadingAudio, { once: true, passive: true });
+ document.addEventListener('touchstart', startIntroLoadingAudio, { once: true, passive: true });
+ document.addEventListener('click', startIntroLoadingAudio, { once: true });
+ startIntroLoadingAudio();
+ // Safety fallback if the audio asset cannot be loaded at all.
+ setTimeout(() => { if (!audioStarted && !loadingFinished && introAudio && introAudio.error) finishBootLoading(); }, 5000);
 })();
 </script>
 
@@ -16699,8 +16762,7 @@ window.updateCameraSensitivity=function(v){
 
 
 
-<!-- External intro voice: place the file in sounds/intro-voice.mp3 -->
-<audio id="intro-voice-audio" src="sounds/intro-voice.mp3" preload="auto" playsinline></audio>
+<!-- intro-voice.mp3 audio element is created by the boot loader before playback. -->
 
 
 <!-- ===== JAVASCRIPT SECTION: MENU BACKGROUND SLIDESHOW ===== -->
@@ -17135,112 +17197,10 @@ window.updateCameraSensitivity=function(v){
 
 
 
-<!-- ===== JAVASCRIPT SECTION: INTRO VOICE ON MATCH START ===== -->
+<!-- ===== INTRO VOICE IS PLAYED DURING INITIAL LOADING ===== -->
 <script id="intro-voice-on-match-start">
-(function () {
-  'use strict';
-  var audio = document.getElementById('intro-voice-audio');
-  if (!audio) return;
-
-  audio.src = 'sounds/intro-voice.mp3';
-  audio.preload = 'auto';
-  audio.loop = false;
-  audio.volume = 1;
-
-  var hasStarted = false;
-  var retryArmed = false;
-
-  function battleBaseIsVisible() {
-    if (!document.body || !document.body.classList.contains('battle-active')) return false;
-    var menu = document.getElementById('settings-modal');
-    var startMenu = document.getElementById('start-menu');
-    function hidden(el) {
-      if (!el) return true;
-      var s = getComputedStyle(el), r = el.getBoundingClientRect();
-      return s.display === 'none' || s.visibility === 'hidden' || r.width === 0 || r.height === 0;
-    }
-    if (!hidden(menu) || !hidden(startMenu)) return false;
-    try {
-      if (typeof playerBaseGroup === 'undefined' || !playerBaseGroup || playerBaseGroup.visible === false) return false;
-      if (typeof scene !== 'undefined' && scene && !scene.getObjectById(playerBaseGroup.id)) return false;
-    } catch (e) { return false; }
-    return true;
-  }
-
-  function tryStartVoice() {
-    if (hasStarted || !battleBaseIsVisible()) return;
-    try {
-      audio.currentTime = 0;
-      var p = audio.play();
-      if (p && typeof p.then === 'function') {
-        p.then(function () {
-          hasStarted = true;
-          removeRetry();
-        }).catch(function () {
-          armRetry();
-        });
-      } else {
-        hasStarted = true;
-        removeRetry();
-      }
-    } catch (e) {
-      armRetry();
-    }
-  }
-
-  function retry() {
-    if (hasStarted) return;
-    // Retry only after the match is active and the main base is visible.
-    tryStartVoice();
-  }
-  function armRetry() {
-    if (retryArmed) return;
-    retryArmed = true;
-    document.addEventListener('pointerdown', retry, true);
-    document.addEventListener('touchstart', retry, true);
-    document.addEventListener('keydown', retry, true);
-  }
-  function removeRetry() {
-    document.removeEventListener('pointerdown', retry, true);
-    document.removeEventListener('touchstart', retry, true);
-    document.removeEventListener('keydown', retry, true);
-    retryArmed = false;
-  }
-
-  audio.addEventListener('ended', function () {
-    audio.pause();
-    try { audio.currentTime = 0; } catch (e) {}
-  });
-
-  // Play immediately after the real game-start function hides the menus and positions the camera.
-  // Keeping play() in the same click call stack avoids mobile-browser autoplay blocking.
-  var original = window.beginConfiguredGame;
-  if (typeof original === 'function' && !original.__introVoiceFixed) {
-    var wrapped = function () {
-      var result = original.apply(this, arguments);
-      if (battleBaseIsVisible()) tryStartVoice();
-      else {
-        // Wait for the base to become visible, then try once; mobile can retry on the next user gesture.
-        var frames = 0;
-        function wait() {
-          if (hasStarted) return;
-          if (battleBaseIsVisible()) tryStartVoice();
-          else if (++frames < 600) requestAnimationFrame(wait);
-        }
-        requestAnimationFrame(wait);
-      }
-      return result;
-    };
-    wrapped.__introVoiceFixed = true;
-    window.beginConfiguredGame = wrapped;
-  }
-
-  // If the local match starts through another code path, wait for the actual battlefield.
-  var observer = new MutationObserver(function () {
-    if (!hasStarted && battleBaseIsVisible()) tryStartVoice();
-  });
-  if (document.body) observer.observe(document.body, { attributes: true, attributeFilter: ['class'] });
-})();
+/* Playback is controlled by the boot-loading screen above.
+   Keep this script intentionally inactive to prevent a second playback at match start. */
 </script>
 
 
