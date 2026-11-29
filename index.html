@@ -5828,16 +5828,15 @@ img { max-width: 100%; }
             for(let i=0;i<pos.count;i++) uv.push((pos.getX(i)-minX)/(maxX-minX)*5, (pos.getZ(i)-minZ)/(maxZ-minZ)*5);
             geo.setAttribute('uv',new THREE.Float32BufferAttribute(uv,2));
             geo.computeVertexNormals();
-            // استخدم خامة الأرض الاحتياطية نفسها التي ظهرت منذ أول إطار.
-            // سابقاً كانت الخريطة تستبدل هذه الخامة بعد تحميل ملفات albedo/roughness/normal
-            // فتتغير ألوان الصحراء فجأة بعد ثوانٍ من بدء المباراة.
-            const oldTerrain=terrainMesh;
-            if(oldTerrain && oldTerrain.material){
-                mesh.material=oldTerrain.material;
-            }
-            mesh.castShadow=false; mesh.receiveShadow=true;
+            const tl=new THREE.TextureLoader();
+            const albedo=tl.load('assets/terrain_albedo.jpg', t=>{t.encoding=THREE.sRGBEncoding;t.wrapS=t.wrapT=THREE.RepeatWrapping;t.needsUpdate=true;});
+            const rough=tl.load('assets/terrain_roughness.jpg', t=>{t.wrapS=t.wrapT=THREE.RepeatWrapping;t.needsUpdate=true;});
+            const normal=tl.load('assets/terrain_normal.jpg', t=>{t.wrapS=t.wrapT=THREE.RepeatWrapping;t.needsUpdate=true;});
+            const mat=new THREE.MeshStandardMaterial({map:albedo,roughnessMap:rough,normalMap:normal,roughness:.96,metalness:0,normalScale:new THREE.Vector2(.55,.55)});
+            mesh.material=mat; mesh.castShadow=false; mesh.receiveShadow=true;
             // يضمن توحيد وضع المجسم مع إحداثيات العالم التي تستخدمها الوحدات.
             root.position.set(0,0,0); root.rotation.set(0,0,0); root.scale.set(1,1,1);
+            const oldTerrain=terrainMesh;
             if(oldTerrain && oldTerrain.parent) oldTerrain.parent.remove(oldTerrain);
             scene.add(root); terrainMesh=mesh;
             window.__externalTerrainModel=root;
