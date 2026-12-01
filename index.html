@@ -4989,6 +4989,296 @@ img { max-width: 100%; }
 
 <!-- ===== JAVASCRIPT SECTION: CORE GAME ENGINE ===== -->
 <script>
+
+    // New nuclear detonation visual effect supplied separately.
+    let nuclearDetonationEffect = null;
+    // Every impact owns its own effect instance so simultaneous player/enemy strikes never overwrite one another.
+    let activeNuclearDetonationEffects = [];
+    let activeNuclearWorldShakes = [];
+    function startNuclearWorldShake(origin) {
+        const roots = [playerBaseGroup, enemyBaseGroup, ...(constructedFactories||[]).map(x=>x&&x.mesh), ...(enemyFactories||[]).map(x=>x&&x.mesh), ...(constructedBarracks||[]).map(x=>x&&x.mesh), ...(constructedArtillery||[]).map(x=>x&&x.mesh), ...(nuclearSilos||[]).map(x=>x&&x.mesh), ...(playerTanks||[]).map(x=>x&&x.mesh), ...(enemyTanks||[]).map(x=>x&&x.mesh)];
+        const now=performance.now();
+        for(const mesh of roots){
+            if(!mesh||!mesh.position||!mesh.visible)continue;
+            const d=Math.hypot(mesh.position.x-origin.x,mesh.position.z-origin.z);
+            if(d>92)continue;
+            const amp=Math.max(.025,(1-d/92)*.62);
+            const old=activeNuclearWorldShakes.find(x=>x.mesh===mesh);
+            if(old){old.started=now;old.duration=1450;old.amp=Math.max(old.amp,amp);continue;}
+            activeNuclearWorldShakes.push({mesh,position:mesh.position.clone(),rotation:mesh.rotation.clone(),started:now,duration:1450,amp});
+        }
+    }
+    function updateNuclearWorldShake(now=performance.now()){
+        for(let i=activeNuclearWorldShakes.length-1;i>=0;i--){
+            const s=activeNuclearWorldShakes[i],t=(now-s.started)/s.duration;
+            if(!s.mesh||!s.mesh.parent||t>=1){
+                if(s.mesh){s.mesh.position.copy(s.position);s.mesh.rotation.copy(s.rotation);}
+                activeNuclearWorldShakes.splice(i,1);continue;
+            }
+            const fade=1-t,phase=(now-s.started)*.045;
+            s.mesh.position.set(s.position.x+Math.sin(phase*1.13)*s.amp*fade,s.position.y+Math.abs(Math.sin(phase*1.7))*s.amp*.24*fade,s.position.z+Math.cos(phase*.91)*s.amp*fade);
+            s.mesh.rotation.set(s.rotation.x+Math.sin(phase*.83)*s.amp*.018*fade,s.rotation.y,s.rotation.z+Math.cos(phase*1.07)*s.amp*.018*fade);
+        }
+    }
+
+class NuclearDetonationEffect {
+  constructor(options = {}) {
+    if (!options.scene || !options.camera) {
+      throw new Error("NuclearDetonationEffect requires { scene, camera } in options.");
+    }
+    this.scene = options.scene;
+    this.camera = options.camera;
+    this.controls = options.controls || null;
+    this.origin = options.origin ? options.origin.clone() : new THREE.Vector3(0, 0, 0);
+    this.maxParticles = options.maxParticles || 1040;
+    this.onFlashStart = typeof options.onFlashStart === "function" ? options.onFlashStart : null;
+    this.onPlumeStart = typeof options.onPlumeStart === "function" ? options.onPlumeStart : null;
+    this.onBlastExpand = typeof options.onBlastExpand === "function" ? options.onBlastExpand : null;
+    this.plumeCallbackFired = false;
+    this.flashCallbackFired = false;
+    this.visualScale = 2.68;
+    this.maxVisualRadius = 42;
+    this.running = false;
+    this.simTime = 0;
+    this.spawnAcc = 0;
+    this.smallFlashDone = false;
+    this.denseRingTimer = 0;
+    this.smallFireRingWaveTimer = 0;
+    this.baseTarget = this.controls ? this.controls.target.clone() : new THREE.Vector3(this.origin.x, this.origin.y + 10.5, this.origin.z);
+    this._initOverlay();
+    this._initSceneObjects();
+  }
+  _initOverlay() {
+    this._lightEl = document.createElement("div");
+    this._lightEl.style.cssText = "position:fixed;inset:0;z-index:999;pointer-events:none;opacity:0;background:radial-gradient(circle at 50% 52%, rgba(255,255,238,1) 0%, rgba(255,235,190,.96) 24%, rgba(255,142,54,.76) 56%, rgba(210,70,12,.24) 82%, rgba(0,0,0,0) 100%);mix-blend-mode:screen";
+    document.body.appendChild(this._lightEl);
+  }
+  _createSmoothCloudTexture() {
+    const size = 256, canvas = document.createElement("canvas");
+    canvas.width = canvas.height = size;
+    const ctx = canvas.getContext("2d"), img = ctx.createImageData(size, size), data = img.data;
+    const hash = (x, y) => { const s = Math.sin(x * 127.1 + y * 311.7) * 43758.5453123; return s - Math.floor(s); };
+    const noise = (x, y) => {
+      const ix = Math.floor(x), iy = Math.floor(y), fx = x - ix, fy = y - iy;
+      const ux = fx * fx * (3 - 2 * fx), uy = fy * fy * (3 - 2 * fy);
+      const a = hash(ix, iy), b = hash(ix + 1, iy), c = hash(ix, iy + 1), d = hash(ix + 1, iy + 1);
+      return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
+    };
+    const fbm = (x, y) => { let v = 0, amp = 0.5; for (let i = 0; i < 5; i++) { v += amp * noise(x, y); x *= 2.02; y *= 2.02; amp *= 0.5; } return v; };
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        const nx = (x / size) * 2 - 1, ny = (y / size) * 2 - 1, r = Math.sqrt(nx * nx + ny * ny);
+        const n1 = fbm((x / size) * 4.6 + 1.4, (y / size) * 4.6 + 3.2);
+        const n2 = fbm((x / size) * 9.2 + 6.1, (y / size) * 9.2 + 2.8);
+        const turb = n1 * 0.72 + n2 * 0.28, edgeR = r + (turb - 0.5) * 0.58;
+        let alpha = Math.max(0, 1 - Math.pow(Math.max(0, edgeR), 1.45));
+        alpha = Math.min(1, Math.max(0, Math.pow(alpha, 1.85) * (0.45 + turb * 0.72)));
+        const idx = (y * size + x) * 4;
+        data[idx] = 255; data[idx + 1] = 248; data[idx + 2] = 238; data[idx + 3] = Math.floor(alpha * 255);
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+    const tex = new THREE.CanvasTexture(canvas); tex.needsUpdate = true; return tex;
+  }
+  _initSceneObjects() {
+    this.rootGroup = new THREE.Group(); this.rootGroup.position.copy(this.origin); this.rootGroup.scale.setScalar(this.visualScale); this.scene.add(this.rootGroup);
+    // Local warm light illuminates nearby ground and wall materials without a full-screen wash.
+    this.fireLight = new THREE.PointLight(0xff8738, 0, 76, 2);
+    this.fireLight.position.set(this.origin.x, this.origin.y + 8, this.origin.z);
+    this.fireLight.castShadow = false;
+    this.scene.add(this.fireLight);
+    this.cloudTex = this._createSmoothCloudTexture();
+    this.smallFireFlashSprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: this.cloudTex, color: 0xff8a24, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending }));
+    this.smallFireFlashSprite.position.set(0, 1.4, 0); this.smallFireFlashSprite.visible = false; this.rootGroup.add(this.smallFireFlashSprite);
+    this.particleGroup = new THREE.Group(); this.rootGroup.add(this.particleGroup);
+    this.particles = [];
+    for (let i = 0; i < this.maxParticles; i++) {
+      const mat = new THREE.SpriteMaterial({ map: this.cloudTex, color: 0xffffff, transparent: true, opacity: 0, depthWrite: false });
+      const sp = new THREE.Sprite(mat); sp.visible = false; this.particleGroup.add(sp);
+      this.particles.push({ sp, mat, active: false, age: 0, maxAge: 6, pos: new THREE.Vector3(), vel: new THREE.Vector3(), size: 4, rotSpeed: 0, role: "columnFire", spiralSide: 1, spiralPhase: 0 });
+    }
+  }
+  _spawn(role, pos, vel, size, maxAge, extra) {
+    const p = this.particles.find(item => !item.active); if (!p) return;
+    p.active = true; p.role = role; p.age = 0; p.maxAge = maxAge; p.pos.copy(pos); p.vel.copy(vel); p.size = size;
+    p.rotSpeed = (Math.random() - 0.5) * 0.32; p.spiralSide = (extra && extra.side) || 1; p.spiralPhase = (extra && extra.phase) || 0;
+    p.mat.rotation = Math.random() * Math.PI * 2;
+    p.mat.blending = (role === "columnFire" || role === "capSpreadFire" || role === "spiralDownFire") ? THREE.AdditiveBlending : THREE.NormalBlending;
+    p.sp.position.copy(p.pos); p.sp.scale.setScalar(size * 0.35); p.sp.visible = true;
+  }
+  _emitDenseRing(activeTime) {
+    const count = 42, speed = 1.75 + Math.min(activeTime * 0.45, 1.8);
+    for (let i = 0; i < count; i++) {
+      const a = (i / count) * Math.PI * 2 + (Math.random() - 0.5) * 0.08, r = 1.4 + (Math.random() - 0.5) * 0.45, dark = i % 2 === 0;
+      this._spawn(dark ? "denseGroundDark" : "denseGroundSilver", new THREE.Vector3(Math.cos(a) * r, 0.72 + Math.random() * 0.45, Math.sin(a) * r), new THREE.Vector3(Math.cos(a) * speed, 0.04 + Math.random() * 0.04, Math.sin(a) * speed), 5.2 + Math.random() * 1.6, 5.6 + Math.random() * 1.2);
+    }
+  }
+  _emitSmallRing() {
+    const count = 22, rad = 1.9;
+    for (let i = 0; i < count; i++) {
+      const a = (i / count) * Math.PI * 2 + (Math.random() - 0.5) * 0.12, dark = i % 2 === 0;
+      this._spawn(dark ? "smallFireRingDark" : "smallFireRingSilver", new THREE.Vector3(Math.cos(a) * rad, 0.75 + Math.random() * 0.4, Math.sin(a) * rad), new THREE.Vector3(Math.cos(a) * 0.22, 1.45 + Math.random() * 0.3, Math.sin(a) * 0.22), 3.4 + Math.random() * 1.1, 4.2 + Math.random() * 1.2);
+    }
+  }
+  _colRadius(y, maxH) {
+    const h = Math.max(0, Math.min(1, y / Math.max(1, maxH)));
+    if (h < 0.55) { const t = h / 0.55, s = t * t * (3 - 2 * t); return 5.4 * (1 - s) + 0.58 * s; }
+    return 0.58 + Math.pow((h - 0.55) / 0.45, 1.15) * 1.25;
+  }
+  trigger(newOrigin = null, owner = "player") {
+    if (newOrigin) { this.origin.copy(newOrigin); this.rootGroup.position.copy(this.origin); }
+    this.owner = owner || "player";
+    this.fireLight.position.set(this.origin.x, this.origin.y + 8, this.origin.z);
+    this.reset(); this.running = true; this.denseRingTimer = 0.85; this.smallFireRingWaveTimer = 0.6;
+  }
+  reset() {
+    this.running = false; this.simTime = 0; this.spawnAcc = 0; this.denseRingTimer = 0; this.smallFireRingWaveTimer = 0; this.smallFlashDone = false;
+    this.smallFireFlashSprite.visible = false; this.smallFireFlashSprite.material.opacity = 0;
+    this.flashCallbackFired = false;
+    this.plumeCallbackFired = false;
+    if (this._lightEl) this._lightEl.style.opacity = "0";
+    if (this.fireLight) this.fireLight.intensity = 0;
+    if (this.controls) this.controls.target.copy(this.baseTarget);
+    for (let i = 0; i < this.particles.length; i++) { this.particles[i].active = false; this.particles[i].sp.visible = false; }
+  }
+  update(dt) {
+    if (!this.running || dt <= 0) return;
+    const step = Math.min(dt * 1.12, 0.05);
+    this.simTime += step; this.spawnAcc += step; this.denseRingTimer += step; this.smallFireRingWaveTimer += step;
+    if (!this.smallFlashDone) {
+      const fp = Math.min(1, this.simTime / 0.75); this.smallFireFlashSprite.visible = true;
+      this.smallFireFlashSprite.scale.setScalar(3.2 + Math.pow(fp, 0.7) * 4.8);
+      this.smallFireFlashSprite.material.opacity = Math.sin(fp * Math.PI) * 0.95;
+      if (this.simTime >= 0.75) { this.smallFlashDone = true; this.smallFireFlashSprite.visible = false; this.smallFireFlashSprite.material.opacity = 0; }
+    }
+    // Camera shake begins at the same instant the nuclear flash appears.
+    if (!this.flashCallbackFired && this.simTime >= 0.025) {
+      this.flashCallbackFired = true;
+      if (this.onFlashStart) this.onFlashStart(this.origin, this.owner);
+    }
+    const flashProgress = Math.min(1, this.simTime / 0.75);
+    const flashEnvelope = this.simTime <= 0.75 ? Math.sin(flashProgress * Math.PI) : 0;
+    if (this._lightEl) this._lightEl.style.opacity = String(Math.max(0, flashEnvelope * 0.98));
+    if (this.fireLight) {
+      const lightAge = this.simTime - 1.45;
+      const lightEnvelope = lightAge < 0 ? 0 : (lightAge < 0.35 ? lightAge / 0.35 : Math.max(0, 1 - Math.max(0, lightAge - 1.1) / 5.2));
+      const flicker = 0.88 + Math.sin(this.simTime * 18) * 0.07 + Math.sin(this.simTime * 31) * 0.05;
+      this.fireLight.intensity = Math.max(0, 48 * lightEnvelope * flicker);
+      this.fireLight.position.set(this.origin.x, this.origin.y + 8 + Math.sin(this.simTime * 3) * 1.2, this.origin.z);
+    }
+    // Start the fire plume and the destructive pressure front almost together with the flash.
+    // Damage is real gameplay damage, not merely a visual ring.
+    if (this.simTime < 0.018) return;
+    if (!this.plumeCallbackFired) {
+      this.plumeCallbackFired = true;
+      if (this.onPlumeStart) this.onPlumeStart(this.origin, this.owner);
+    }
+    const activeTime = Math.max(0, this.simTime - 0.018);
+    // Invisible expanding blast front: it begins immediately and expands in sync with smoke/fire.
+    if (this.onBlastExpand && activeTime >= 0 && activeTime <= 2.35) {
+      const grow = Math.min(1, activeTime / 2.35);
+      const eased = grow * grow * (3 - 2 * grow);
+      this.onBlastExpand(this.origin, this.owner, 6 + 36 * eased);
+    }
+    const globalSmokeEndFade = Math.max(0, 1 - Math.max(0, (activeTime - 11.0) / 7.0));
+    const riseProg = Math.min(1, activeTime / 5.0), capCenterY = 8.2 + riseProg * 5.8, columnTopY = capCenterY + 0.6;
+    if (activeTime < 7.5 && this.denseRingTimer > 0.85) { this.denseRingTimer = 0; this._emitDenseRing(activeTime); }
+    if (activeTime < 11.5 && this.smallFireRingWaveTimer > 0.65) { this.smallFireRingWaveTimer = 0; this._emitSmallRing(); }
+    if (this.spawnAcc > 0.044) {
+      this.spawnAcc = 0;
+      if (activeTime < 13.0) {
+        const y = 0.35 + Math.random() * (columnTopY - 0.35), maxR = this._colRadius(y, columnTopY), r = Math.sqrt(Math.random()) * maxR, a = Math.random() * Math.PI * 2;
+        const rv = (y / Math.max(1, columnTopY)) < 0.55 ? -0.35 : 0.22;
+        this._spawn("columnFire", new THREE.Vector3(Math.cos(a) * r, y, Math.sin(a) * r), new THREE.Vector3(Math.cos(a) * rv, 1.7 + Math.random() * 0.45, Math.sin(a) * rv), 2.8 + maxR * 0.56 + Math.random() * 1.0, 3.5 + Math.random() * 1.4);
+      }
+      if (activeTime > 0.2 && activeTime < 14.0 && globalSmokeEndFade > 0.01) {
+        const side = Math.random() < 0.5 ? 1 : -1, isFire = Math.random() < 0.45;
+        this._spawn(isFire ? "spiralDownFire" : (Math.random() < 0.5 ? "spiralDownSilver" : "spiralDownBlack"), new THREE.Vector3(side * (1.4 + Math.random() * 2.6), capCenterY - 0.5 + Math.random() * 3.0, (Math.random() - 0.5) * 2.2), new THREE.Vector3(side * (1.15 + Math.random() * 0.55), -(1.35 + Math.random() * 0.55), (Math.random() - 0.5) * 0.85), (isFire ? 3.8 : 5.6) + Math.random() * 2.0, 3.6 + Math.random() * 1.6, { side, phase: Math.random() * Math.PI * 2 });
+      }
+      if (activeTime > 0.2 && activeTime < 16.5 && globalSmokeEndFade > 0.01) {
+        const a = Math.random() * Math.PI * 2, rad = Math.sqrt(Math.random()) * 6.2, py = capCenterY + (Math.random() - 0.3) * 4.2, outV = 0.58 + Math.random() * 0.42;
+        const vel = new THREE.Vector3(Math.cos(a) * outV, 0.52 + Math.random() * 0.28, Math.sin(a) * outV), pos = new THREE.Vector3(Math.cos(a) * rad, py, Math.sin(a) * rad);
+        this._spawn(Math.random() < 0.52 ? "capSilver" : "capBlack", pos, vel, 5.8 + Math.random() * 2.6, 8.5 + Math.random() * 3.0);
+        if (activeTime < 13.5 && Math.random() < 0.58) this._spawn("capSpreadFire", pos.clone().add(new THREE.Vector3((Math.random() - 0.5) * 1.4, (Math.random() - 0.5) * 1.2, (Math.random() - 0.5) * 1.4)), vel.clone().multiplyScalar(1.08), 4.4 + Math.random() * 2.0, 5.6 + Math.random() * 2.2);
+      }
+    }
+    for (let i = 0; i < this.particles.length; i++) {
+      const p = this.particles[i]; if (!p.active) continue;
+      p.age += step; if (p.age >= p.maxAge) { p.active = false; p.sp.visible = false; continue; }
+      const t = p.age / p.maxAge;
+      if (p.role === "denseGroundSilver" || p.role === "denseGroundDark") { p.pos.addScaledVector(p.vel, step); p.pos.y = Math.max(0.65, p.pos.y); }
+      else if (p.role === "smallFireRingSilver" || p.role === "smallFireRingDark") { p.vel.x *= 1 - step * 0.5; p.vel.z *= 1 - step * 0.5; p.pos.addScaledVector(p.vel, step); }
+      else if (p.role === "spiralDownFire" || p.role === "spiralDownSilver" || p.role === "spiralDownBlack") {
+        p.pos.x += (p.vel.x + Math.sin(p.age * 5.5 + p.spiralPhase) * 1.75 * 0.55 * p.spiralSide) * step;
+        p.pos.y += p.vel.y * step;
+        p.pos.z += (p.vel.z + Math.cos(p.age * 5.5 + p.spiralPhase) * 1.55 * p.spiralSide * 0.55) * step;
+        if (p.pos.y < 3.5) p.pos.x += p.spiralSide * step * 1.35;
+        if (p.pos.y < 0.45) p.pos.y = 0.45;
+      } else {
+        p.vel.multiplyScalar(1 - step * 0.14);
+        if ((p.role === "capSilver" || p.role === "capBlack" || p.role === "capSpreadFire") && t > 0.35) p.vel.y -= step * 0.18;
+        p.pos.addScaledVector(p.vel, step); if (p.pos.y < 0.45) p.pos.y = 0.45;
+        if (p.role === "columnFire") {
+          const targetR = this._colRadius(p.pos.y, columnTopY), curR = Math.sqrt(p.pos.x * p.pos.x + p.pos.z * p.pos.z);
+          if (curR > targetR && curR > 0.01) { const pull = targetR / curR; p.pos.x *= 0.82 + 0.18 * pull; p.pos.z *= 0.82 + 0.18 * pull; }
+        }
+      }
+      const radial = Math.hypot(p.pos.x, p.pos.z);
+      const worldRadiusLimit = this.maxVisualRadius / this.visualScale;
+      if (radial > worldRadiusLimit) { const k = worldRadiusLimit / radial; p.pos.x *= k; p.pos.z *= k; p.vel.x *= 0.35; p.vel.z *= 0.35; }
+      p.sp.position.copy(p.pos); p.mat.rotation += p.rotSpeed * step;
+      const fadeIn = Math.min(1, t * 5.0), fadeOut = Math.pow(1 - t, 1.4);
+      if (p.role === "denseGroundSilver" || p.role === "denseGroundDark") {
+        p.sp.scale.setScalar(p.size * (0.55 + Math.pow(t, 0.6) * 1.45));
+        const fl = t < 0.65 ? 1.0 : Math.pow(1 - (t - 0.65) / 0.35, 1.6);
+        if (p.role === "denseGroundSilver") { const g = 0.44 + (1 - t) * 0.14; p.mat.color.setRGB(g * 1.05, g * 1.02, g * 1.06); p.mat.opacity = fadeIn * fl * globalSmokeEndFade * 0.88; }
+        else { const d = 0.11 + (1 - t) * 0.07; p.mat.color.setRGB(d, d, d * 1.04); p.mat.opacity = fadeIn * fl * globalSmokeEndFade * 0.92; }
+      } else if (p.role === "columnFire") {
+        p.sp.scale.setScalar(p.size * (0.55 + Math.pow(t, 0.55) * 0.9));
+        p.mat.color.setRGB(1.0, Math.max(0.22, 0.76 - t * 0.54), 0.06);
+        p.mat.opacity = fadeIn * fadeOut * (activeTime > 9.5 ? Math.max(0, 1 - (activeTime - 9.5) / 3.8) : 1) * 0.72;
+      } else if (p.role === "capSpreadFire") {
+        p.sp.scale.setScalar(p.size * (0.55 + Math.pow(t, 0.55) * 1.2));
+        p.mat.color.setRGB(1.0, Math.max(0.18, 0.68 - t * 0.48), 0.06);
+        p.mat.opacity = fadeIn * fadeOut * (activeTime > 10.0 ? Math.max(0, 1 - (activeTime - 10.0) / 4.5) : 1) * 0.62;
+      } else if (p.role === "smallFireRingSilver") {
+        p.sp.scale.setScalar(p.size * (0.5 + (1 - t * 0.35) * 0.85));
+        const g = 0.45 + (1 - t) * 0.15; p.mat.color.setRGB(g * 1.05, g * 1.02, g * 1.06); p.mat.opacity = fadeIn * fadeOut * globalSmokeEndFade * 0.68;
+      } else if (p.role === "smallFireRingDark") {
+        p.sp.scale.setScalar(p.size * (0.5 + (1 - t * 0.35) * 0.85));
+        const d = 0.12 + (1 - t) * 0.07; p.mat.color.setRGB(d, d, d * 1.04); p.mat.opacity = fadeIn * fadeOut * globalSmokeEndFade * 0.72;
+      } else if (p.role === "spiralDownFire") {
+        p.sp.scale.setScalar(p.size * (0.55 + Math.pow(t, 0.5) * 1.0));
+        p.mat.color.setRGB(1.0, Math.max(0.22, 0.75 - t * 0.52), 0.07);
+        p.mat.opacity = fadeIn * fadeOut * (activeTime > 10.5 ? Math.max(0, 1 - (activeTime - 10.5) / 3.5) : 1) * 0.68;
+      } else if (p.role === "spiralDownSilver") {
+        p.sp.scale.setScalar(p.size * (0.58 + Math.pow(t, 0.5) * 1.2));
+        const s = 0.58 + (1 - t) * 0.16; p.mat.color.setRGB(s, s * 1.02, s * 1.06); p.mat.opacity = fadeIn * fadeOut * globalSmokeEndFade * 0.56;
+      } else if (p.role === "spiralDownBlack") {
+        p.sp.scale.setScalar(p.size * (0.58 + Math.pow(t, 0.5) * 1.25));
+        const b = 0.11 + (1 - t) * 0.07; p.mat.color.setRGB(b, b, b * 1.05); p.mat.opacity = fadeIn * fadeOut * globalSmokeEndFade * 0.62;
+      } else if (p.role === "capSilver") {
+        p.sp.scale.setScalar(p.size * (0.55 + Math.pow(t, 0.5) * 1.2));
+        const s = 0.58 + (1 - t) * 0.16; p.mat.color.setRGB(s, s * 1.02, s * 1.06); p.mat.opacity = fadeIn * fadeOut * globalSmokeEndFade * 0.58;
+      } else if (p.role === "capBlack") {
+        p.sp.scale.setScalar(p.size * (0.55 + Math.pow(t, 0.5) * 1.25));
+        const b = 0.10 + (1 - t) * 0.06; p.mat.color.setRGB(b, b, b * 1.05); p.mat.opacity = fadeIn * fadeOut * globalSmokeEndFade * 0.64;
+      }
+    }
+    if (this.simTime > 26) this.running = false;
+  }
+  dispose() {
+    if (this.rootGroup && this.rootGroup.parent) this.rootGroup.parent.remove(this.rootGroup);
+    if (this.fireLight && this.fireLight.parent) this.fireLight.parent.remove(this.fireLight);
+    if (this._lightEl && this._lightEl.parentNode) this._lightEl.parentNode.removeChild(this._lightEl);
+    if (this.rootGroup) this.rootGroup.traverse(o => {
+      if (o.geometry) o.geometry.dispose();
+      if (o.material) { if (Array.isArray(o.material)) o.material.forEach(m => m.dispose()); else o.material.dispose(); }
+    });
+    if (this.cloudTex) this.cloudTex.dispose();
+  }
+}
+
     // ===== نظام صوت موحّد وإصلاح تشغيل الأصوات على الهاتف =====
     // ملفات الصوت الموجودة فعلياً داخل مجلد sounds في مشروعك.
     // تمت إزالة أي أسماء لملفات غير موجودة حتى لا تتعطل الأصوات على الهاتف.
@@ -5572,7 +5862,6 @@ img { max-width: 100%; }
     let nuclearTargetMode = false;
     let nuclearTargetMarker = null;
     let nuclearMissilesInFlight = [];
-    let nuclearFireParticles = [];
     let cashDepots = []; // player/enemy cash depots with collectible $10 crates
     let artilleryShells = [];
     let artilleryFxParticles = [];
@@ -5857,6 +6146,13 @@ img { max-width: 100%; }
         scene.fog = new THREE.FogExp2(0x9b9282, 0.00058); // ضباب أخف حتى تبقى الأرض والمباني واضحة من مسافة بعيدة
 
         camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 1500);
+        nuclearDetonationEffect = new NuclearDetonationEffect({
+            scene,
+            camera,
+            maxParticles: 860,
+            onFlashStart: () => triggerCameraShake(0.105),
+            onPlumeStart: (origin, owner) => applyNuclearBlastDamage(origin, owner)
+        });
         updateCameraPosition();
 
         // استعادة جودة العرض الأصلية: تنعيم الحواف ودقة ثابتة دون خفض تلقائي للصورة.
@@ -6445,9 +6741,17 @@ function startGame(){openBattleSetup();}
                 return;
             }
             const mats=Array.isArray(o.material)?o.material:[o.material];
+            mats.forEach(m=>{
+                if(m && (m.isMeshStandardMaterial || m.isMeshPhysicalMaterial)){
+                    m.envMapIntensity=Math.max(m.envMapIntensity||0,1.28);
+                    if((m.metalness||0)>.06){m.roughness=Math.min(m.roughness??.7,.46);}
+                    m.needsUpdate=true;
+                }
+            });
             const transparentOnly=mats.length && mats.every(m=>m && (m.transparent || (typeof m.opacity==='number' && m.opacity<0.72)));
             o.castShadow=!transparentOnly;
             o.receiveShadow=true;
+            if(!transparentOnly && !o.userData.noBuildingShadow) o.castShadow=true;
         });
         if(renderer && renderer.shadowMap) renderer.shadowMap.needsUpdate=true;
     }
@@ -6494,12 +6798,12 @@ function startGame(){openBattleSetup();}
         dirLight.target.position.set(0, 0, 0);
         scene.add(dirLight.target);
         dirLight.castShadow = true;
-        dirLight.shadow.mapSize.width = 2048;
-        dirLight.shadow.mapSize.height = 2048;
-        dirLight.shadow.radius = 4.0;
+        dirLight.shadow.mapSize.width = 3072;
+        dirLight.shadow.mapSize.height = 3072;
+        dirLight.shadow.radius = 3.0;
         dirLight.shadow.camera.near = 1;
         dirLight.shadow.camera.far = 1050;
-        const shadowExtent = 360;
+        const shadowExtent = 320;
         dirLight.shadow.camera.left = -shadowExtent;
         dirLight.shadow.camera.right = shadowExtent;
         dirLight.shadow.camera.top = shadowExtent;
@@ -6911,7 +7215,7 @@ function startGame(){openBattleSetup();}
         if(!builder||builder.isDestroyed||!builder.isBuilder||!depot||depot.team!==builder.team)return false;
         if(builder.cashCargo){showFloatingMsg('Deliver the current cash crate to your command base first');return true;}
         if(!depot.crates.length){showFloatingMsg('CASH DEPOT EMPTY');return true;}
-        builder.cashRun={depot,phase:'pickup'};builder.buildTarget=null;builder.isBuilding=false;
+        builder._cashStoppedForDestroyedBase=false;builder.cashRun={depot,phase:'pickup'};builder.buildTarget=null;builder.isBuilding=false;
         if(depot.loadMarker)depot.loadMarker.visible=true;
         builder.target=new THREE.Vector3(depot.mesh.position.x,getTerrainHeight(depot.mesh.position.x,depot.mesh.position.z),depot.mesh.position.z);
         builder.hasPlayerMoveOrder=true;showFloatingMsg('LOAD CRATE — DOZER WILL SHUTTLE $10 CRATES AUTOMATICALLY');return true;
@@ -6920,6 +7224,16 @@ function startGame(){openBattleSetup();}
         const allBuilders=[...(playerTanks||[]),...(enemyTanks||[])].filter(u=>u&&u.isBuilder&&!u.isDestroyed&&u.mesh);
         for(const b of allBuilders){
             const run=b.cashRun;if(!run)continue;
+            const deliveryBase=run.depot&&run.depot.base;
+            if(!deliveryBase||deliveryBase.isDestroyed||!deliveryBase.visible){
+                if(b.cashCargo){disposeCashCrate(b.cashCargo);b.cashCargo=null;}
+                if(run.depot&&run.depot.loadMarker)run.depot.loadMarker.visible=false;
+                b.cashRun=null;
+                b.target=null;
+                b.hasPlayerMoveOrder=false;
+                if(!b._cashStoppedForDestroyedBase){b._cashStoppedForDestroyedBase=true;showFloatingMsg(b.team==='player'?'COMMAND BASE DESTROYED — CASH TRANSPORT STOPPED':'ENEMY COMMAND BASE DESTROYED — CASH TRANSPORT STOPPED');}
+                continue;
+            }
             if(run.phase==='pickup'){
                 const depot=run.depot;
                 if(!depot||depot.isDestroyed||!depot.crates.length){b.cashRun=null;b.target=null;if(depot&&depot.loadMarker)depot.loadMarker.visible=false;showFloatingMsg('CASH DEPOT EMPTY — COLLECTION COMPLETE');continue;}
@@ -7357,11 +7671,13 @@ function startGame(){openBattleSetup();}
             return [...(constructedFactories||[]),...(enemyFactories||[]),...(constructedBarracks||[]),...(constructedArtillery||[]),...(nuclearSilos||[])].some(alive) ||
                 [...(activeFactoryConstructions||[]),...(activeBarracksConstruction?[activeBarracksConstruction]:[]),...(activeNuclearConstructions||[])].some(c=>c&&alive(c.build));
         };
-        if(!hasSurvivingStructure(side)){
+        const playerBuilderCanRebuild=side==='player'&&(playerTanks||[]).some(u=>u&&u.isBuilder&&!u.isDestroyed&&u.mesh);
+        if(!hasSurvivingStructure(side)&&!playerBuilderCanRebuild){
             if(fromTeam==='player') startCinematicEnding(true);
             else if(fromTeam==='enemy') startCinematicEnding(false);
         }else{
-            showFloatingMsg('COMMAND HQ DESTROYED — ENEMY STRUCTURES STILL ACTIVE');
+            if(playerBuilderCanRebuild)showFloatingMsg('COMMAND HQ DESTROYED — SELECT YOUR DOZER TO BUILD A NEW MILITARY BASE');
+            else showFloatingMsg('COMMAND HQ DESTROYED — ENEMY STRUCTURES STILL ACTIVE');
         }
     }
 
@@ -9861,78 +10177,74 @@ function startGame(){openBattleSetup();}
         }
     }
 
+    // كل الدخان في المحرك يستخدم نفس خامة السحب الإجرائية للمؤثر النووي الجديد.
     function addSmokeParticle(pos, customColor = 0x222222, scale = 1, motion = null) {
-        if (smokeParticles.length >= COMBAT_PERF.maxSmokeParticles) return;
-        // Soft, layered billows: irregular overlapping lobes avoid the old smooth-ball look.
-        const group=new THREE.Group();
-        const dark=(Number(customColor)&0xffffff)<=0x303030;
-        const outerMat=new THREE.MeshBasicMaterial({color:customColor,transparent:true,opacity:dark?.48:.22,depthWrite:false});
-        const midMat=new THREE.MeshBasicMaterial({color:dark?0x55514d:0xaaa39a,transparent:true,opacity:dark?.23:.13,depthWrite:false});
-        const innerMat=new THREE.MeshBasicMaterial({color:dark?0x17191a:0x6e6b66,transparent:true,opacity:dark?.18:.07,depthWrite:false});
-        const outer=new THREE.Mesh(new THREE.SphereGeometry(.92*scale,11,8),outerMat);
-        const lobeA=new THREE.Mesh(new THREE.SphereGeometry(.64*scale,9,7),midMat);
-        const lobeB=new THREE.Mesh(new THREE.SphereGeometry(.58*scale,9,7),outerMat.clone());
-        const inner=new THREE.Mesh(new THREE.SphereGeometry(.48*scale,9,7),innerMat);
-        outer.scale.set(1.42,.94,1.3);
-        lobeA.position.set(.42*scale,.12*scale,.18*scale);lobeA.scale.set(1.12,.9,1.08);
-        lobeB.position.set(-.38*scale,-.08*scale,-.2*scale);lobeB.scale.set(1.08,.92,1.12);
-        inner.position.set(.08*scale,.13*scale,-.04*scale);inner.scale.set(1.2,.9,1.12);
-        group.add(outer,lobeA,lobeB,inner);
-        [outerMat,midMat,innerMat,lobeB.material].forEach(m=>m.userData.baseOpacity=m.opacity);
-        const groundH=getTerrainHeight(pos.x,pos.z);
-        group.position.set(pos.x+(Math.random()-.5)*.55*scale,Math.max(pos.y,groundH+.48)+Math.random()*.22*scale,pos.z+(Math.random()-.5)*.55*scale);
-        group.rotation.y=Math.random()*Math.PI*2;scene.add(group);
-        const life=motion?.life||(dark?115+Math.random()*35:58+Math.random()*16);
-        smokeParticles.push({mesh:group,life,maxLife:life,age:0,
-            vy:motion?.vy??(dark?.09+Math.random()*.045:.045+Math.random()*.035),
-            driftX:motion?.driftX??(Math.random()-.5)*.014,
-            driftZ:motion?.driftZ??(Math.random()-.5)*.014,
-            baseScale:scale,modernSmoke:true,mushroomSmoke:!!motion?.mushroom});
+        if (!pos || !scene || smokeParticles.length >= COMBAT_PERF.maxSmokeParticles) return;
+        const texture = nuclearDetonationEffect && nuclearDetonationEffect.cloudTex;
+        if (!texture) return;
+        const group = new THREE.Group();
+        const dark = (Number(customColor) & 0xffffff) <= 0x505050;
+        const layers = [
+            { s: 1.55, x: 0, z: 0, opacity: dark ? .46 : .30 },
+            { s: 1.05, x: .24, z: -.16, opacity: dark ? .30 : .20 },
+            { s: .82, x: -.22, z: .18, opacity: dark ? .22 : .14 }
+        ];
+        for (const layer of layers) {
+            const mat = new THREE.SpriteMaterial({ map: texture, color: customColor, transparent: true,
+                opacity: layer.opacity, depthWrite: false, blending: THREE.NormalBlending });
+            mat.userData.baseOpacity = layer.opacity;
+            const sprite = new THREE.Sprite(mat);
+            sprite.position.set(layer.x * scale, 0, layer.z * scale);
+            sprite.scale.set(scale * layer.s, scale * layer.s, 1);
+            group.add(sprite);
+        }
+        const groundH = getTerrainHeight(pos.x, pos.z);
+        group.position.set(pos.x, Math.max(pos.y, groundH + .35), pos.z);
+        group.rotation.y = Math.random() * Math.PI * 2;
+        scene.add(group);
+        const life = motion?.life || (dark ? 115 + Math.random() * 35 : 58 + Math.random() * 16);
+        smokeParticles.push({ mesh: group, life, maxLife: life, age: 0,
+            vy: motion?.vy ?? (dark ? .09 + Math.random() * .045 : .045 + Math.random() * .035),
+            driftX: motion?.driftX ?? (Math.random() - .5) * .014,
+            driftZ: motion?.driftZ ?? (Math.random() - .5) * .014,
+            baseScale: scale, modernSmoke: true, nuclearTextureSmoke: true,
+            rocketTrail: !!motion?.rocketTrail, unifiedFire: !!motion?.fire });
     }
 
-    function createMushroomSmokeCloud(centerPos,power=1){
-        if(!centerPos||!scene)return;
-        // Nuclear plume grows in stages: compact rising stem first, then the cap rolls outward.
-        // The cloud is deliberately gathered vertically before it slowly blooms.
-        const spawnLayer=(kind)=>{
-            if(!scene)return;
-            const budget=Math.max(0,COMBAT_PERF.maxSmokeParticles-smokeParticles.length);
-            const count=Math.min(kind==='stem'?30:(kind==='cap'?34:22),budget);
-            for(let i=0;i<count;i++){
-                const a=Math.random()*Math.PI*2;
-                let r,y,size,color,drift,vy;
-                if(kind==='stem'){
-                    r=(.8+Math.random()*3.8)*power;
-                    y=(3+Math.random()*22)*power;
-                    size=(2.4+Math.random()*2.2)*power;
-                    color=Math.random()<.42?0x242321:0x393632;
-                    drift=.012+Math.random()*.018; vy=.105+Math.random()*.055;
-                }else if(kind==='cap'){
-                    // Start close to the stem; horizontal expansion is gradual, not an instant ring.
-                    r=(2+Math.random()*7)*power;
-                    y=(23+Math.random()*13)*power;
-                    size=(3.5+Math.random()*3.2)*power;
-                    color=Math.random()<.30?0x71665a:(Math.random()<.5?0x49433e:0x302e2b);
-                    drift=.025+Math.random()*.026; vy=.055+Math.random()*.035;
-                }else{
-                    r=(3+Math.random()*9)*power;
-                    y=(1+Math.random()*3.2)*power;
-                    size=(3.0+Math.random()*3.0)*power;
-                    color=Math.random()<.45?0x51483f:0x393633;
-                    drift=.045+Math.random()*.035; vy=.012+Math.random()*.018;
-                }
-                const pos=centerPos.clone().add(new THREE.Vector3(Math.cos(a)*r,y,Math.sin(a)*r));
-                addSmokeParticle(pos,color,size,{mushroom:true,life:300+Math.random()*130,vy,
-                    driftX:Math.cos(a)*drift+(Math.random()-.5)*.012,
-                    driftZ:Math.sin(a)*drift+(Math.random()-.5)*.012});
-            }
-        };
-        spawnLayer('stem');
-        // Delayed cap and low dust skirt make the cloud visibly climb before it blooms.
-        setTimeout(()=>spawnLayer('cap'),1500);
-        setTimeout(()=>spawnLayer('ground'),2600);
-        setTimeout(()=>spawnLayer('cap'),3900);
+    function addUnifiedFireParticle(pos, scale = 1, life = 28) {
+        if (!pos || !scene || smokeParticles.length >= COMBAT_PERF.maxSmokeParticles || !nuclearDetonationEffect?.cloudTex) return;
+        const group = new THREE.Group();
+        const colors = [0xff4b0b, 0xff9a24, 0xffe0a0];
+        colors.forEach((color, i) => {
+            const mat = new THREE.SpriteMaterial({ map: nuclearDetonationEffect.cloudTex, color,
+                transparent: true, opacity: [.78, .66, .52][i], depthWrite: false, blending: THREE.AdditiveBlending });
+            mat.userData.baseOpacity = mat.opacity;
+            const sprite = new THREE.Sprite(mat);
+            sprite.position.y = -i * .10 * scale;
+            sprite.scale.set(scale * [1.45, .92, .48][i], scale * [2.8, 2.05, 1.35][i], 1);
+            group.add(sprite);
+        });
+        group.position.copy(pos); group.rotation.y = Math.random() * Math.PI * 2; scene.add(group);
+        smokeParticles.push({ mesh: group, life, maxLife: life, age: 0, vy: .12 + Math.random() * .18,
+            driftX: (Math.random() - .5) * .10, driftZ: (Math.random() - .5) * .10,
+            baseScale: scale, modernSmoke: true, unifiedFire: true });
     }
+
+    function createUnifiedBlastCloud(centerPos, power = 1) {
+        if (!centerPos) return;
+        const count = Math.min(72, Math.max(0, COMBAT_PERF.maxSmokeParticles - smokeParticles.length));
+        for (let i = 0; i < count; i++) {
+            const a = Math.random() * Math.PI * 2;
+            const r = (1.2 + Math.random() * 8.5) * power;
+            const y = (.8 + Math.random() * 18) * power;
+            const pos = centerPos.clone().add(new THREE.Vector3(Math.cos(a) * r, y, Math.sin(a) * r));
+            addSmokeParticle(pos, Math.random() < .55 ? 0x292725 : 0x77736e,
+                (2.0 + Math.random() * 3.2) * power,
+                { life: 180 + Math.random() * 90, vy: .075 + Math.random() * .045,
+                  driftX: Math.cos(a) * (.018 + Math.random() * .025), driftZ: Math.sin(a) * (.018 + Math.random() * .025) });
+        }
+    }
+
 
     function createScudGroundSmoke(centerPos,power=1){
         if(!centerPos||!scene)return;
@@ -9992,34 +10304,39 @@ function startGame(){openBattleSetup();}
     }
 
     function addRocketTrailParticle(pos, scale = 1) {
-        if(smokeParticles.length>90)return;
-        const group=new THREE.Group();
-        const smokeMat=new THREE.MeshBasicMaterial({color:0x8f9699,transparent:true,opacity:.20,depthWrite:false});
-        const smokeCoreMat=new THREE.MeshBasicMaterial({color:0x4b5563,transparent:true,opacity:.10,depthWrite:false});
-        const smoke=new THREE.Mesh(new THREE.SphereGeometry(1.05*scale,9,7),smokeMat);
-        const smokeCore=new THREE.Mesh(new THREE.SphereGeometry(.55*scale,7,6),smokeCoreMat);
-        smoke.scale.set(1.15,.88,1.15); group.add(smoke,smokeCore); group.position.copy(pos); scene.add(group);
-        smokeParticles.push({mesh:group,life:34+Math.random()*14,vy:.045,driftX:(Math.random()-.5)*.012,driftZ:(Math.random()-.5)*.012,baseScale:scale,rocketTrail:true});
+        addSmokeParticle(pos, 0xbfc4c7, scale * 1.15,
+            { life: 48 + Math.random() * 18, vy: .035, rocketTrail: true,
+              driftX: (Math.random() - .5) * .018, driftZ: (Math.random() - .5) * .018 });
     }
 
-    function createModernScudMissile() {
+    function createModernScudMissile(variant = 'scud') {
         const group = new THREE.Group();
         group.name = "scudMissile";
 
-        // شارة علم سوريا واضحة على جسم الصاروخ، بخامة عالية التباين لا تعتمد على إضاءة المشهد.
-        const flagCanvas = document.createElement('canvas'); flagCanvas.width = 256; flagCanvas.height = 128;
-        const flagCtx = flagCanvas.getContext('2d');
-        flagCtx.fillStyle = '#ffffff'; flagCtx.fillRect(0, 0, 256, 128);
-        flagCtx.fillStyle = '#168447'; flagCtx.fillRect(0, 0, 256, 42.7);
-        flagCtx.fillStyle = '#111820'; flagCtx.fillRect(0, 85.3, 256, 42.7);
-        const drawFlagStar = (x, y, r) => { flagCtx.beginPath(); for(let k=0;k<10;k++){const a=-Math.PI/2+k*Math.PI/5,rr=k%2===0?r:r*.43;const px=x+Math.cos(a)*rr,py=y+Math.sin(a)*rr;k?flagCtx.lineTo(px,py):flagCtx.moveTo(px,py);}flagCtx.closePath();flagCtx.fillStyle='#d92732';flagCtx.fill(); };
-        drawFlagStar(86,64,13); drawFlagStar(128,64,13); drawFlagStar(170,64,13);
-        const flagTexture = new THREE.CanvasTexture(flagCanvas); flagTexture.colorSpace = THREE.SRGBColorSpace;
-        const bodyMat = new THREE.MeshStandardMaterial({ color: 0xffffff, map: flagTexture, roughness: 0.34, metalness: 0.48 });
-        const noseMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.12, metalness: 0.92 });
-        const darkMat = new THREE.MeshStandardMaterial({ color: 0x1f2937, roughness: 0.32, metalness: 0.72 });
-        const bandMat = new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.28, metalness: 0.86 });
-        const accentMat = new THREE.MeshStandardMaterial({ color: 0x22d3ee, emissive: 0x0e7490, emissiveIntensity: 0.8, roughness: 0.2, metalness: 0.45 });
+        // Metallic military finish: nuclear warhead is polished silver; SCUD is black with bright silver details.
+        const isNuclear = variant === 'nuclear';
+        const bodyMat = new THREE.MeshStandardMaterial({
+            color: isNuclear ? 0xe7edf2 : 0x151a20,
+            roughness: isNuclear ? 0.19 : 0.24,
+            metalness: isNuclear ? 0.96 : 0.91
+        });
+        const noseMat = new THREE.MeshStandardMaterial({
+            color: isNuclear ? 0xffffff : 0xcbd3da,
+            roughness: 0.12, metalness: 0.98
+        });
+        const darkMat = new THREE.MeshStandardMaterial({
+            color: isNuclear ? 0x56616b : 0x080b0f,
+            roughness: 0.22, metalness: 0.94
+        });
+        const bandMat = new THREE.MeshStandardMaterial({
+            color: isNuclear ? 0xf4f7fa : 0xaeb8c2,
+            roughness: 0.16, metalness: 0.98
+        });
+        const accentMat = new THREE.MeshStandardMaterial({
+            color: isNuclear ? 0xb9c5ce : 0x8b9aa7,
+            emissive: isNuclear ? 0x26323b : 0x101820,
+            emissiveIntensity: 0.18, roughness: 0.2, metalness: 0.92
+        });
 
         const body = new THREE.Mesh(new THREE.CylinderGeometry(0.92, 0.98, 12.2, 24), bodyMat);
         body.castShadow = true;
@@ -10388,25 +10705,20 @@ function startGame(){openBattleSetup();}
 
     function deltaTimeSafe(){const t=performance.now();const d=t-(window.__artilleryLastTick||t);window.__artilleryLastTick=t;return Math.max(8,Math.min(50,d));}
     function spawnArtilleryPuff(position,scale=1,life=1.25,direction=null){
-        // Three overlapping lobes create a compact volumetric smoke puff instead of a smooth ball.
-        const group=new THREE.Group();
-        const materials=[];
-        const baseColor=0x393631;
-        const parts=[
-            {r:.66,x:0,y:0,z:0,op:.52},
-            {r:.48,x:.34,y:.10,z:-.12,op:.36},
-            {r:.43,x:-.29,y:-.08,z:.16,op:.42}
-        ];
-        for(const part of parts){
-            const mat=new THREE.MeshBasicMaterial({color:baseColor,transparent:true,opacity:part.op,depthWrite:false});
-            const puff=new THREE.Mesh(new THREE.SphereGeometry(part.r*scale,9,7),mat);
-            puff.position.set(part.x*scale,part.y*scale,part.z*scale);
-            puff.scale.set(1.18,.78,1.08);group.add(puff);materials.push(mat);
+        // Artillery smoke shares the soft volumetric cloud texture used by the new nuclear effect.
+        const group=new THREE.Group(), materials=[];
+        const tex=nuclearDetonationEffect&&nuclearDetonationEffect.cloudTex;
+        const layers=[{s:1.55,o:.50,c:0x3b3935},{s:1.12,o:.38,c:0x625d55},{s:.82,o:.28,c:0x91897d}];
+        for(const layer of layers){
+            const mat=new THREE.SpriteMaterial({map:tex||null,color:layer.c,transparent:true,opacity:layer.o,depthWrite:false});
+            const sp=new THREE.Sprite(mat);sp.scale.set(scale*layer.s,scale*layer.s,1);
+            sp.position.set((Math.random()-.5)*.22*scale,(Math.random()-.5)*.18*scale,(Math.random()-.5)*.22*scale);
+            group.add(sp);materials.push(mat);
         }
         group.position.copy(position);scene.add(group);
         const side=direction?new THREE.Vector3(direction.z,0,-direction.x).normalize():new THREE.Vector3((Math.random()-.5),0,(Math.random()-.5)).normalize();
         const lateral=(.045+Math.random()*.055)*(Math.random()<.5?-1:1);
-        artilleryFxParticles.push({mesh:group,materials,age:0,life,base:scale,drift:side.multiplyScalar(lateral).add(new THREE.Vector3(0,.008+Math.random()*.012,0))});
+        artilleryFxParticles.push({mesh:group,materials,age:0,life,base:scale,drift:side.multiplyScalar(lateral).add(new THREE.Vector3(0,.018+Math.random()*.018,0))});
     }
     function spawnArtilleryEmber(position,direction=null){
         const mesh=new THREE.Mesh(new THREE.SphereGeometry(.22+Math.random()*.16,8,6),new THREE.MeshBasicMaterial({
@@ -10425,6 +10737,7 @@ function startGame(){openBattleSetup();}
         const core=new THREE.Mesh(new THREE.SphereGeometry(.48,10,8),new THREE.MeshBasicMaterial({color:0xffd58a,transparent:true,opacity:.96,blending:THREE.AdditiveBlending,depthWrite:false}));
         core.position.copy(flame.position).addScaledVector(direction,.18);core.scale.set(.9,.75,1.55);scene.add(core);
         artilleryFxParticles.push({mesh:core,materials:[core.material],age:0,life:.13,base:1,flash:true,drift:new THREE.Vector3()});
+        if(typeof addUnifiedFireParticle==='function') addUnifiedFireParticle(origin.clone().addScaledVector(direction,.8),.62,.30);
         for(let n=0;n<10;n++){
             const p=origin.clone().addScaledVector(direction,.35+Math.random()*1.1);
             p.x+=(Math.random()-.5)*.65;p.y+=(Math.random()-.5)*.35;p.z+=(Math.random()-.5)*.65;
@@ -10469,8 +10782,16 @@ function startGame(){openBattleSetup();}
         add(new THREE.CylinderGeometry(5.1,6.0,3.4,32),steel,0,2.6,0);
         add(new THREE.CylinderGeometry(3.9,4.2,4.5,28),dark,0,5.9,0);
         add(new THREE.TorusGeometry(5.0,.34,10,36),warning,0,4.2,0).rotation.x=Math.PI/2;
+        // Reinforced polished launch deck: concentric locking rails, radial braces and anchor bolts.
+        const deckRing=add(new THREE.TorusGeometry(7.2,.22,10,48),light,0,1.18,0);deckRing.rotation.x=Math.PI/2;
+        const innerDeckRing=add(new THREE.TorusGeometry(5.8,.16,8,48),steel,0,1.24,0);innerDeckRing.rotation.x=Math.PI/2;
+        for(let k=0;k<8;k++){
+            const a=k*Math.PI/4, x=Math.cos(a)*8.1, z=Math.sin(a)*8.1;
+            const brace=add(new THREE.BoxGeometry(3.8,.38,.58),steel,Math.cos(a)*6.1,1.38,Math.sin(a)*6.1);brace.rotation.y=-a;
+            add(new THREE.CylinderGeometry(.22,.22,.22,12),warning,x,1.42,z);
+        }
         // Missile standing upright on its launch platform.
-        const rocket=createModernScudMissile(); rocket.name='nuclearSiloRocket'; rocket.scale.setScalar(1.62); rocket.position.set(0,24,0); root.add(rocket);
+        const rocket=createModernScudMissile('nuclear'); rocket.name='nuclearSiloRocket'; rocket.scale.setScalar(1.72); rocket.position.set(0,24,0); root.add(rocket);
         // Service gantry on the right side.
         add(new THREE.BoxGeometry(5.5,1.1,1.0),steel,7.2,25.5,0);
         add(new THREE.BoxGeometry(1.0,26,1.0),steel,9.4,13.6,0);
@@ -10535,7 +10856,7 @@ function startGame(){openBattleSetup();}
         const builder=selectedTank&&getUnitKind(selectedTank)==='builder'&&!selectedTank.isDestroyed?selectedTank:null;
         if(!builder){showFloatingMsg('Select the construction dozer first');return;}
         if(activeNuclearConstructions.some(c=>c.builder===builder)||isBuilderFactoryBusy(builder)||activeArtilleryConstructions.some(c=>c.builder===builder)||getBuilderBarracksConstruction(builder)){showFloatingMsg('This dozer is already building');return;}
-        if(playerMoney<2500){showFloatingMsg('Insufficient funds — nuclear silo costs $2500');return;}
+        if(playerMoney<2000){showFloatingMsg('Insufficient funds — nuclear silo costs $2500');return;}
         hideFactoryPlacement();nuclearBuildMode=true;nuclearBuildPoint=null;
         if(nuclearBuildGhost?.mesh)scene.remove(nuclearBuildGhost.mesh);
         nuclearBuildGhost=createNuclearSilo(builder.mesh.position.x,builder.mesh.position.z,true,'player');
@@ -10555,8 +10876,8 @@ function startGame(){openBattleSetup();}
     }
 
     function startNuclearSiloConstruction(builder,point){
-        if(!builder||builder.isDestroyed||playerMoney<2500)return;
-        playerMoney-=2500;totalMoneySpent+=2500;updateEconomyUI();
+        if(!builder||builder.isDestroyed||playerMoney<2000)return;
+        playerMoney-=2000;totalMoneySpent+=2500;updateEconomyUI();
         if(nuclearBuildGhost?.mesh)scene.remove(nuclearBuildGhost.mesh);
         nuclearBuildGhost=null;nuclearBuildMode=false;nuclearBuildPoint=null;
         const build=createNuclearSilo(point.x,point.z,true,'player');
@@ -10611,100 +10932,74 @@ function startGame(){openBattleSetup();}
         const hits=raycaster.intersectObject(terrainMesh);
         if(hits.length){const p=hits[0].point;nuclearTargetMarker.position.set(p.x,getTerrainHeight(p.x,p.z)+.22,p.z);}
     }
-    function spawnNuclearFire(pos,amount=2,intense=false){
-        // Layered, tapered flame tongues rather than floating glowing spheres.
-        for(let i=0;i<amount;i++){
-            const height=(intense?3.2:1.9)+Math.random()*(intense?3.8:1.8);
-            const radius=(intense?1.05:.48)+Math.random()*(intense?1.25:.5);
-            const mat=new THREE.MeshBasicMaterial({
-                color:Math.random()>(intense?.34:.5)?0xff6a12:0xffc45b,
-                transparent:true,opacity:intense?.88:.78,
-                blending:THREE.AdditiveBlending,depthWrite:false
-            });
-            const mesh=new THREE.Mesh(new THREE.ConeGeometry(radius,height,9,1),mat);
-            mesh.position.copy(pos);
-            mesh.position.x+=(Math.random()-.5)*(intense?9:3.2);
-            mesh.position.z+=(Math.random()-.5)*(intense?9:3.2);
-            mesh.position.y+=(Math.random()-.5)*(intense?2.8:1.2)+height*.28;
-            mesh.rotation.z=(Math.random()-.5)*.48;
-            mesh.rotation.x=(Math.random()-.5)*.48;
-            scene.add(mesh);
-            nuclearFireParticles.push({mesh,vx:(Math.random()-.5)*(intense?.58:.24),vy:.24+Math.random()*(intense?.58:.28),vz:(Math.random()-.5)*(intense?.58:.24),life:intense?28+Math.random()*24:18+Math.random()*16,age:0,base:mat.opacity});
+    function spawnNuclearFire(pos, amount = 2, intense = false) {
+        // نفس خامة وشكل اللهب الموجودين داخل المؤثر النووي الجديد، دون مخاريط النار القديمة.
+        for (let i = 0; i < amount; i++) {
+            const p = pos.clone();
+            p.x += (Math.random() - .5) * (intense ? 5.5 : 2.4);
+            p.z += (Math.random() - .5) * (intense ? 5.5 : 2.4);
+            p.y += (Math.random() - .5) * (intense ? 2.0 : .9);
+            addUnifiedFireParticle(p, intense ? 2.6 + Math.random() * 1.5 : 1.25 + Math.random() * .8,
+                intense ? 34 + Math.random() * 22 : 22 + Math.random() * 16);
         }
     }
+
     function fireNuclearMissile(targetPoint,siloOverride=null){
         const silo=siloOverride||selectedNuclearSilo;if(!silo||!silo.done||Date.now()<silo.launchReadyAt)return;
         const start=silo.mesh.position.clone();start.y+=20;
-        const missile=createModernScudMissile();missile.scale.setScalar(1.05);missile.position.copy(start);
+        const missile=createModernScudMissile('nuclear');missile.scale.setScalar(1.05);missile.position.copy(start);
         missile.quaternion.setFromUnitVectors(new THREE.Vector3(0,1,0),new THREE.Vector3(0,1,0));
         const exhaust=new THREE.Group();exhaust.name='nuclearRocketExhaust';
-        const plumeMat=new THREE.MeshBasicMaterial({color:0xff4b0b,transparent:true,opacity:.88,blending:THREE.AdditiveBlending,depthWrite:false});
-        const flame=new THREE.Mesh(new THREE.ConeGeometry(3.5,19,20,2),plumeMat);
-        flame.name='nuclearOuterFlame';flame.rotation.x=Math.PI;flame.position.y=-17;exhaust.add(flame);
-        const mid=new THREE.Mesh(new THREE.ConeGeometry(2.05,15,18,2),new THREE.MeshBasicMaterial({color:0xffa12b,transparent:true,opacity:.94,blending:THREE.AdditiveBlending,depthWrite:false}));
-        mid.rotation.x=Math.PI;mid.position.y=-14;exhaust.add(mid);
-        const core=new THREE.Mesh(new THREE.ConeGeometry(1.05,10.5,16,2),new THREE.MeshBasicMaterial({color:0xfff0c2,transparent:true,opacity:.98,blending:THREE.AdditiveBlending,depthWrite:false}));
-        core.rotation.x=Math.PI;core.position.y=-11.5;exhaust.add(core);
-        const glow=new THREE.Mesh(new THREE.SphereGeometry(2.4,12,9),new THREE.MeshBasicMaterial({color:0xff8a22,transparent:true,opacity:.55,blending:THREE.AdditiveBlending,depthWrite:false}));
-        glow.position.y=-4.8;glow.scale.set(.9,1.8,.9);exhaust.add(glow);
-        exhaust.scale.setScalar(.78);exhaust.userData.flameParts=[flame,mid,core,glow];missile.add(exhaust);scene.add(missile);
+        const flameParts=[];
+        [
+            { color:0xff4b0b, x:3.1, y:15.5, opacity:.80 },
+            { color:0xffa12b, x:2.05, y:12.8, opacity:.72 },
+            { color:0xfff0c2, x:1.05, y:9.4, opacity:.62 }
+        ].forEach((cfg)=>{
+            const mat=new THREE.SpriteMaterial({map:nuclearDetonationEffect.cloudTex,color:cfg.color,transparent:true,
+                opacity:cfg.opacity,blending:THREE.AdditiveBlending,depthWrite:false});
+            const sprite=new THREE.Sprite(mat);sprite.scale.set(cfg.x,cfg.y,1);sprite.position.y=-cfg.y*.72;
+            exhaust.add(sprite);flameParts.push(sprite);
+        });
+        exhaust.scale.setScalar(.78);exhaust.userData.flameParts=flameParts;missile.add(exhaust);scene.add(missile);
         silo.launchReadyAt=Date.now()+150000;silo.lastAlarmAt=0;silo.lastReadySmokeAt=0;silo.rocketLoaded=false;
         const siloRocket=silo.mesh.getObjectByName('nuclearSiloRocket');if(siloRocket)siloRocket.visible=false;
         playSound('nuclearLaunch',1.0);playSound('rocket',.9);
-        triggerCameraShake(.16);shakeTimer=Math.max(shakeTimer,34);shakeIntensity=Math.max(shakeIntensity,.15);
         const targetGround = targetPoint.clone(); targetGround.y = getTerrainHeight(targetGround.x,targetGround.z);
         // لا يبقى كشف الهدف بعد إطلاق الصاروخ؛ كشف المؤشر مؤقت أثناء التحديد فقط.
         nuclearMissilesInFlight.push({mesh:missile,target:targetGround,speed:190,phase:'ascent',altitude:start.y+560,offscreenAt:0,trailAt:0,lastUpdate:performance.now(),owner:silo.owner||'player'});
         nuclearTargetMode=false;
-        if(nuclearTargetMarker){nuclearTargetMarker.position.set(targetGround.x,targetGround.y+.28,targetGround.z);nuclearTargetMarker.visible=true;}
+        if(nuclearTargetMarker) nuclearTargetMarker.visible=false;
         updateNuclearPanel();showFloatingMsg('☢ الصاروخ يرتفع عمودياً');
+    }
+    function applyNuclearBlastDamage(ground,fromTeam='player',radius=null,hitSet=null){
+        // The invisible blast front expands from the impact point and damages each object once.
+        radius = radius == null ? (nuclearDetonationEffect ? nuclearDetonationEffect.maxVisualRadius : 42) : radius;
+        hitSet = hitSet || new Set();
+        const hit=(obj)=>{if(!obj||hitSet.has(obj))return false;hitSet.add(obj);return true;};
+        const allUnits=[...(playerTanks||[]),...(enemyTanks||[]),...(reconVehicles||[]),...(ambulances||[])];
+        allUnits.forEach(u=>{if(!u||u.isDestroyed||!u.mesh||hitSet.has(u))return;const d=Math.hypot(u.mesh.position.x-ground.x,u.mesh.position.z-ground.z);if(d<=radius&&hit(u)){u.hp=0;try{destroyCombatUnitSafely(u,fromTeam);}catch(e){u.isDestroyed=true;u.mesh.visible=false;}}});
+        if(typeof soldiers!=='undefined'&&Array.isArray(soldiers)) soldiers.forEach(u=>{if(!u||u.isDestroyed||!u.mesh||hitSet.has(u))return;const d=Math.hypot(u.mesh.position.x-ground.x,u.mesh.position.z-ground.z);if(d<=radius&&hit(u)){try{if(typeof startInfantryDeath==='function')startInfantryDeath(u);else{u.hp=0;u.isDestroyed=true;u.mesh.visible=false;}}catch(e){u.isDestroyed=true;u.mesh.visible=false;}}});
+        [...(constructedFactories||[]),...(enemyFactories||[])].forEach(b=>{if(!b||b.isDestroyed||!b.mesh||hitSet.has(b))return;const d=Math.hypot(b.mesh.position.x-ground.x,b.mesh.position.z-ground.z);if(d<=radius&&hit(b))damageFactory(b,99999,fromTeam);});
+        [...(constructedBarracks||[])].forEach(b=>{if(!b||b.isDestroyed||!b.mesh||hitSet.has(b))return;const d=Math.hypot(b.mesh.position.x-ground.x,b.mesh.position.z-ground.z);if(d<=radius&&hit(b))damageBarracks(b,99999,fromTeam);});
+        (constructedArtillery||[]).forEach(a=>{if(!a||a.isDestroyed||!a.mesh||hitSet.has(a))return;const d=Math.hypot(a.mesh.position.x-ground.x,a.mesh.position.z-ground.z);if(d<=radius&&hit(a))damageArtillery(a,99999,fromTeam);});
+        (oilRigs||[]).forEach(r=>{if(!r||r.isDestroyed||hitSet.has(r))return;const d=Math.hypot((r.x||0)-ground.x,(r.z||0)-ground.z);if(d<=radius&&hit(r))damageOilRig(r,99999,fromTeam);});
+        (nuclearSilos||[]).slice().forEach(b=>{if(!b||b.isDestroyed||!b.mesh||hitSet.has(b))return;if(Math.hypot(b.mesh.position.x-ground.x,b.mesh.position.z-ground.z)<=radius&&hit(b))damageNuclearSilo(b,99999,fromTeam);});
+        [playerBaseGroup,enemyBaseGroup].forEach(base=>{if(!base||base.isDestroyed||!base.mesh||hitSet.has(base))return;if(Math.hypot(base.mesh.position.x-ground.x,base.mesh.position.z-ground.z)<=radius&&hit(base))damageCommandBase(base,999999,fromTeam);});
     }
     function explodeNuclearMissile(point,fromTeam='player'){
         const ground=new THREE.Vector3(point.x,getTerrainHeight(point.x,point.z),point.z);
         playSound('nuclearExplosion',1.0);playSound('explosion',1.0);
-        triggerCameraShake(.16);shakeTimer=Math.max(shakeTimer,48);shakeIntensity=Math.max(shakeIntensity,.16);
-        // Short-lived white flash and an expanding shockwave; all are removed automatically.
-        const flash=new THREE.Mesh(new THREE.SphereGeometry(1,24,16),new THREE.MeshBasicMaterial({color:0xffffff,transparent:true,opacity:.96,blending:THREE.AdditiveBlending,depthWrite:false}));
-        flash.position.copy(ground);flash.position.y+=9;scene.add(flash);
-        const light=new THREE.PointLight(0xffffff,20,190,2);light.position.copy(flash.position);scene.add(light);
-        const ring=new THREE.Mesh(new THREE.RingGeometry(1,2.8,72),new THREE.MeshBasicMaterial({color:0xffe7a3,transparent:true,opacity:.95,side:THREE.DoubleSide,blending:THREE.AdditiveBlending,depthWrite:false}));
-        ring.rotation.x=-Math.PI/2;ring.position.copy(ground);ring.position.y+=.45;scene.add(ring);
-        const started=performance.now();
-        const animateFlash=()=>{
-            const t=(performance.now()-started)/2600;
-            if(t>=1){scene.remove(flash);scene.remove(light);scene.remove(ring);flash.geometry.dispose();flash.material.dispose();ring.geometry.dispose();ring.material.dispose();return;}
-            const k=1-t;flash.scale.setScalar(6+42*t);flash.material.opacity=.96*k;light.intensity=20*k;
-            ring.scale.setScalar(1+17*t);ring.material.opacity=.95*k;
-            requestAnimationFrame(animateFlash);
-        };requestAnimationFrame(animateFlash);
-        // A taller, wider mushroom cloud gives the nuclear blast a distinct silhouette.
-        // Spawn it first so the shared smoke-particle budget reserves room for the main plume.
-        createMushroomSmokeCloud(ground,1.35);
-        // A restrained vertical orange-white fire glow flickers inside the rising smoke stem.
-        spawnNuclearFire(ground,18,true);
-        // Ground-hugging debris smoke around the blast perimeter, kept moderate for mobile performance.
-        // Keep the first smoke column tight; the delayed mushroom cap expands later.
-        for(let i=0;i<12;i++){
-            const a=Math.random()*Math.PI*2,r=Math.random()*3.8;
-            const p=ground.clone();p.x+=Math.cos(a)*r;p.z+=Math.sin(a)*r;p.y+=2+Math.random()*8;
-            addSmokeParticle(p,i%3===0?0x171717:0x333638,2.0+Math.random()*2.2,
-                {life:240+Math.random()*70,vy:.12+Math.random()*.05,driftX:(Math.random()-.5)*.018,driftZ:(Math.random()-.5)*.018});
-        }
-        createModernImpactFlash(ground,fromTeam,{isScud:false,heavy:true});
-        // No black scorch decal or dark crater is left on the ground after a nuclear strike.
-        if(nuclearTargetMarker){nuclearTargetMarker.position.copy(ground);nuclearTargetMarker.position.y+=.28;nuclearTargetMarker.visible=true;setTimeout(()=>{if(nuclearTargetMarker&&!nuclearTargetMode&&!(nuclearMissilesInFlight&&nuclearMissilesInFlight.length))nuclearTargetMarker.visible=false;},10500);}
-        // Heavy circular damage against vehicles, infantry and constructed structures.
-        const radius=132;
-        const allUnits=[...(playerTanks||[]),...(enemyTanks||[]),...(reconVehicles||[]),...(ambulances||[])];
-        allUnits.forEach(u=>{if(!u||u.isDestroyed||!u.mesh)return;const d=Math.hypot(u.mesh.position.x-ground.x,u.mesh.position.z-ground.z);if(d<=radius){u.hp=0;try{destroyCombatUnitSafely(u,fromTeam);}catch(e){u.isDestroyed=true;u.mesh.visible=false;}}});
-        if(typeof soldiers!=='undefined'&&Array.isArray(soldiers)) soldiers.forEach(u=>{if(!u||u.isDestroyed||!u.mesh)return;const d=Math.hypot(u.mesh.position.x-ground.x,u.mesh.position.z-ground.z);if(d<=radius){try{if(typeof startInfantryDeath==='function')startInfantryDeath(u);else{u.hp=0;u.isDestroyed=true;u.mesh.visible=false;}}catch(e){u.isDestroyed=true;u.mesh.visible=false;}}});
-        [...(constructedFactories||[]),...(enemyFactories||[])].forEach(b=>{if(!b||b.isDestroyed||!b.mesh)return;const d=Math.hypot(b.mesh.position.x-ground.x,b.mesh.position.z-ground.z);if(d<=radius)damageFactory(b,99999,fromTeam);});
-        [...(constructedBarracks||[])].forEach(b=>{if(!b||b.isDestroyed||!b.mesh)return;const d=Math.hypot(b.mesh.position.x-ground.x,b.mesh.position.z-ground.z);if(d<=radius)damageBarracks(b,99999,fromTeam);});
-        (constructedArtillery||[]).forEach(a=>{if(!a||a.isDestroyed||!a.mesh)return;const d=Math.hypot(a.mesh.position.x-ground.x,a.mesh.position.z-ground.z);if(d<=radius)damageArtillery(a,99999,fromTeam);});
-        (oilRigs||[]).forEach(r=>{if(!r||r.isDestroyed)return;const d=Math.hypot((r.x||0)-ground.x,(r.z||0)-ground.z);if(d<=radius)damageOilRig(r,99999,fromTeam);});
-        nuclearSilos.slice().forEach(b=>{if(!b.isDestroyed&&b.mesh&&Math.hypot(b.mesh.position.x-ground.x,b.mesh.position.z-ground.z)<=radius)damageNuclearSilo(b,99999,fromTeam);});
-        [playerBaseGroup,enemyBaseGroup].forEach(base=>{if(base&&!base.isDestroyed&&base.mesh&&Math.hypot(base.mesh.position.x-ground.x,base.mesh.position.z-ground.z)<=radius)damageCommandBase(base,999999,fromTeam);});
-        showFloatingMsg('☢ NUCLEAR DETONATION — BLAST ZONE DESTROYED');
+        if(nuclearTargetMarker) nuclearTargetMarker.visible=false;
+        // A separate effect instance per missile prevents either team's blast from moving/resetting the other.
+        const blastHitSet=new Set();
+        const blastEffect=new NuclearDetonationEffect({
+            scene,camera,controls:typeof controls!=='undefined'?controls:null,maxParticles:620,
+            onFlashStart:(origin,owner)=>{shakeTimer=Math.max(shakeTimer,92);shakeIntensity=Math.max(shakeIntensity,.34);startNuclearWorldShake(ground);applyNuclearBlastDamage(origin,owner,8,blastHitSet);if(typeof addUnifiedFireParticle==='function'){addUnifiedFireParticle(ground.clone().add(new THREE.Vector3(0,1.1,0)),2.8,64);addUnifiedFireParticle(ground.clone().add(new THREE.Vector3(2.2,.8,-1.4)),1.8,46);}},
+            onBlastExpand:(origin,owner,radius)=>applyNuclearBlastDamage(origin,owner,radius,blastHitSet)
+        });
+        blastEffect.trigger(ground,fromTeam);
+        activeNuclearDetonationEffects.push(blastEffect);
     }
     function updateNuclearSystem(now){
         now=now||performance.now();
@@ -10757,7 +11052,7 @@ function startGame(){openBattleSetup();}
                 const remaining=Math.max(0,m.mesh.position.y-m.target.y);
                 if(remaining<Math.max(3,m.speed*dt*1.35)){
                     explodeNuclearMissile(m.target,m.owner||'player');
-                    if(nuclearTargetMarker){nuclearTargetMarker.position.copy(m.target);nuclearTargetMarker.position.y+=.28;nuclearTargetMarker.visible=true;}
+                    if(nuclearTargetMarker) nuclearTargetMarker.visible=false;
                     scene.remove(m.mesh);m.mesh.traverse(o=>{if(o.geometry)o.geometry.dispose();if(o.material){(Array.isArray(o.material)?o.material:[o.material]).forEach(x=>x.dispose());}});
                     nuclearMissilesInFlight=nuclearMissilesInFlight.filter(x=>x!==m);continue;
                 }
@@ -10784,7 +11079,6 @@ function startGame(){openBattleSetup();}
                 }
             }
         }
-        for(let i=nuclearFireParticles.length-1;i>=0;i--){const f=nuclearFireParticles[i];f.age++;if(!f.mesh||f.age>=f.life){if(f.mesh?.parent)scene.remove(f.mesh);f.mesh?.geometry?.dispose();f.mesh?.material?.dispose();nuclearFireParticles.splice(i,1);continue;}f.mesh.position.x+=f.vx;f.mesh.position.y+=f.vy;f.mesh.position.z+=f.vz;f.mesh.material.opacity=f.base*Math.pow(1-f.age/f.life,1.25);f.mesh.scale.x*=1.012;f.mesh.scale.z*=1.012;f.mesh.scale.y*=1.006;}
         if(selectedNuclearSilo)updateNuclearPanel();
         nuclearSilos.forEach(silo=>{
             if(!silo.done||silo.isDestroyed)return;
@@ -13816,8 +14110,19 @@ function createArmyFactory(x,z,ghost=false){
         if(unit.lastHitWasExplosion && unit.mesh){
             unit.impactMotion=unit.impactMotion||{x:(Math.random()-.5)*1.8,z:(Math.random()-.5)*1.8,y:.25,spinX:(Math.random()-.5)*.8,spinY:(Math.random()-.5)*.8,spinZ:(Math.random()-.5)*.8,t:0,flip:Math.random()<.25,airborne:Math.random()<.18};
         }
+        const destroyedAt=unit.mesh?unit.mesh.position.clone():null;
         createUnitWreck(unit);
-        if (!unit.isInfantry && unit.mesh) createDestroyedTargetAfterburn(unit.mesh.position, unit.type === 'rocket' ? 1.18 : 0.88);
+        if (!unit.isInfantry && unit.mesh) {
+            createDestroyedTargetAfterburn(unit.mesh.position, unit.type === 'rocket' ? 1.28 : 1.02);
+            if(typeof createUnifiedBlastCloud==='function') createUnifiedBlastCloud(unit.mesh.position.clone(),1.05);
+            if(typeof addUnifiedFireParticle==='function') addUnifiedFireParticle(unit.mesh.position.clone().add(new THREE.Vector3(0,.65,0)),.95,42);
+            // Keep the burning wreck briefly, then remove the vehicle silhouette and its wreck mesh.
+            const wreck=unit.wreckMesh||unit.mesh.userData?.wreckMesh||null;
+            setTimeout(()=>{
+                if(unit.mesh){unit.mesh.visible=false;}
+                if(wreck&&wreck.parent){wreck.parent.remove(wreck);wreck.traverse(o=>{if(o.geometry)o.geometry.dispose();if(o.material){(Array.isArray(o.material)?o.material:[o.material]).forEach(m=>m.dispose());}});}
+            },5200);
+        }
 
         if(unit.isInfantry){
             startInfantryDeath(unit);
@@ -14218,7 +14523,7 @@ function createArmyFactory(x,z,ghost=false){
         createModernImpactFlash(centerPos, fromTeam, { isScud, heavy:true });
         createBlackImpactCrater(centerPos, (isScud ? 9.5 : 6.2) + Math.random()*1.8, isScud ? 28000 : 20000);
         if(isScud) createScudGroundSmoke(centerPos,1.35);
-        else createMushroomSmokeCloud(centerPos,0.92);
+        else createUnifiedBlastCloud(centerPos,0.92);
 
         const groundY = getTerrainHeight(centerPos.x, centerPos.z);
         // نبضة غبار منخفضة جداً على الأرض؛ أزلنا العمود الناري والحلقات البيضاء/البرتقالية القديمة.
@@ -14566,11 +14871,11 @@ function createArmyFactory(x,z,ghost=false){
             p.mesh.position.y += p.vy;
             p.mesh.position.x += p.driftX || 0;
             p.mesh.position.z += p.driftZ || 0;
-            p.mesh.scale.multiplyScalar(p.rocketTrail ? 1.035 : (p.groundDust ? 1.012 : (p.modernSmoke ? (p.mushroomSmoke?1.014:1.011) : 1.025)));
-            p.mesh.rotation.y += p.mushroomSmoke ? 0.0025 : 0.006;
+            p.mesh.scale.multiplyScalar(p.unifiedFire ? 1.018 : (p.rocketTrail ? 1.025 : (p.groundDust ? 1.012 : (p.modernSmoke ? 1.011 : 1.025))));
+            p.mesh.rotation.y += 0.006;
             const lifeT=Math.max(0,Math.min(1,p.life/(p.maxLife||1)));
             const smoothFade=lifeT*lifeT*(3-2*lifeT);
-            const fade = p.rocketTrail ? 0.94 : (p.groundDust ? 0.94 : (p.modernSmoke ? smoothFade : 0.965));
+            const fade = p.groundDust ? 0.94 : (p.modernSmoke ? smoothFade : 0.965);
             for (let c = 0; c < p.mesh.children.length; c++) {
                 const mat = p.mesh.children[c].material;
                 if (mat && mat.opacity !== undefined) {
@@ -15577,7 +15882,72 @@ function createArmyFactory(x,z,ghost=false){
         showFloatingMsg('🏳️ YOU SURRENDERED — YOUR ARMY WAS DESTROYED AND A SURRENDER FLAG WAS RAISED');
     }
 
+    let rebuildingPlayerCommandBase=false;
+    function ensureRebuildBaseButton(){
+        const bar=document.getElementById('construction-bar');
+        if(!bar||document.getElementById('rebuild-command-base-btn'))return;
+        const btn=document.createElement('button');
+        btn.id='rebuild-command-base-btn';
+        btn.type='button';
+        btn.textContent='BUILD MILITARY BASE  ·  $2000';
+        btn.style.cssText='display:none;position:relative;z-index:30;min-height:42px;margin:5px;padding:8px 12px;border:1px solid #d6b65a;border-radius:7px;background:linear-gradient(180deg,#344b36,#17271d);color:#fff2c3;font:900 11px Arial;cursor:pointer;';
+        btn.addEventListener('click',startRebuildPlayerCommandBase);
+        bar.insertBefore(btn,bar.firstChild);
+    }
+    function startRebuildPlayerCommandBase(){
+        if(rebuildingPlayerCommandBase||!playerBaseGroup||!playerBaseGroup.isDestroyed)return;
+        const builder=(playerTanks||[]).find(u=>u&&u.isBuilder&&!u.isDestroyed&&u.mesh);
+        if(!builder){showFloatingMsg('SELECT A CONSTRUCTION DOZER TO BUILD A NEW MILITARY BASE');return;}
+        if(playerMoney<2000){showFloatingMsg('INSUFFICIENT FUNDS — MILITARY BASE COSTS $2000');return;}
+        playerMoney-=2000;updateEconomyUI();rebuildingPlayerCommandBase=true;
+        const pos=builder.mesh.position.clone();pos.y=getTerrainHeight(pos.x,pos.z);
+        const fresh=new THREE.Group();fresh.name='__PLAYER_REBUILT_MILITARY_BASE__';fresh.userData.team='player';
+        fresh.position.copy(pos);fresh.rotation.y=builder.mesh.rotation.y;fresh.scale.setScalar(.12);
+        createBaseStructure(fresh,false);fresh.visible=true;scene.add(fresh);
+        playerBaseGroup=fresh;
+        const depot=cashDepots.find(d=>d&&d.team==='player');if(depot)depot.base=fresh;
+        const started=performance.now(),duration=36000;
+        showFloatingMsg('MILITARY BASE CONSTRUCTION STARTED — 36 SECONDS');
+        const animateBuild=()=>{
+            if(!fresh.parent)return;
+            const t=Math.min(1,(performance.now()-started)/duration);
+            const eased=t*t*(3-2*t);fresh.scale.setScalar(.12+1.0*eased);
+            if(t<1){requestAnimationFrame(animateBuild);return;}
+            fresh.scale.setScalar(1.12);fresh.hp=6500;fresh.maxHp=6500;fresh.isDestroyed=false;
+            fresh.mesh=fresh;fresh.owner='player';fresh.team='player';fresh.isCommandBase=true;
+            rebuildingPlayerCommandBase=false;
+            const btn=document.getElementById('rebuild-command-base-btn');if(btn)btn.style.display='none';
+            showFloatingMsg('NEW MILITARY COMMAND BASE OPERATIONAL');
+        };
+        requestAnimationFrame(animateBuild);
+        const btn=document.getElementById('rebuild-command-base-btn');if(btn){btn.disabled=true;btn.textContent='BASE UNDER CONSTRUCTION…';}
+    }
+    function checkRebuildBaseButton(){
+        ensureRebuildBaseButton();
+        const btn=document.getElementById('rebuild-command-base-btn');
+        if(btn&&!rebuildingPlayerCommandBase){const lost=!!(playerBaseGroup&&playerBaseGroup.isDestroyed);btn.style.display=lost?'inline-block':'none';btn.disabled=false;btn.textContent='BUILD MILITARY BASE  ·  $2000';}
+    }
+
+    let lastBattleEliminationCheckAt=0;
+    function checkBattleElimination(now=performance.now()){
+        checkRebuildBaseButton();
+        if(gameOver||now-lastBattleEliminationCheckAt<450)return;
+        lastBattleEliminationCheckAt=now;
+        const alive=(x,owner)=>x&&!x.isDestroyed&&(x.owner||x.team||owner)===owner;
+        const playerStructures=[...(constructedFactories||[]),...(constructedBarracks||[]),...(constructedArtillery||[]),...(nuclearSilos||[])].some(x=>alive(x,'player')) ||
+            [...(activeFactoryConstructions||[]),...(activeBarracksConstruction?[activeBarracksConstruction]:[]),...(activeArtilleryConstructions||[]),...(activeNuclearConstructions||[])].some(c=>c&&alive(c.build||c,'player'));
+        const enemyStructures=[...(enemyFactories||[]),...(constructedFactories||[]),...(constructedBarracks||[]),...(constructedArtillery||[]),...(nuclearSilos||[])].some(x=>alive(x,'enemy')) ||
+            [...(activeFactoryConstructions||[]),...(activeBarracksConstruction?[activeBarracksConstruction]:[]),...(activeArtilleryConstructions||[]),...(activeNuclearConstructions||[])].some(c=>c&&alive(c.build||c,'enemy'));
+        const playerHQAlive=!!(playerBaseGroup&&!playerBaseGroup.isDestroyed);
+        const enemyHQAlive=!!(enemyBaseGroup&&!enemyBaseGroup.isDestroyed);
+        const playerCanRebuild=!!(playerTanks||[]).some(u=>u&&u.isBuilder&&!u.isDestroyed&&u.mesh);
+        if(!playerHQAlive&&!playerStructures&&playerCanRebuild)return;
+        if(!playerHQAlive&&!playerStructures)startCinematicEnding(false);
+        else if(!enemyHQAlive&&!enemyStructures)startCinematicEnding(true);
+    }
+
     function startCinematicEnding(isPlayerWinner) {
+        if(gameOver && isCinematicEnding) return;
         gameOver = true;
         isCinematicEnding = true;
         
@@ -15824,6 +16194,18 @@ function createArmyFactory(x,z,ghost=false){
         if (nuclearTargetMode && nuclearTargetMarker && nuclearTargetMarker.visible) {
             revealers.push({x:nuclearTargetMarker.position.x,z:nuclearTargetMarker.position.z,r:180});
         }
+        if (Array.isArray(nuclearMissilesInFlight)) {
+            nuclearMissilesInFlight.forEach(m => { if (m && m.target) revealers.push({x:m.target.x,z:m.target.z,r:180}); });
+        }
+        if (nuclearDetonationEffect && nuclearDetonationEffect.running && nuclearDetonationEffect.origin) {
+            revealers.push({x:nuclearDetonationEffect.origin.x,z:nuclearDetonationEffect.origin.z,r:180});
+        }
+        // Reveal every simultaneous blast independently, regardless of which team launched it.
+        if (Array.isArray(activeNuclearDetonationEffects)) {
+            activeNuclearDetonationEffects.forEach(effect => {
+                if (effect && effect.running && effect.origin) revealers.push({x:effect.origin.x,z:effect.origin.z,r:180});
+            });
+        }
 
         // رؤية قصيرة للقوات العادية؛ مركبة الاستطلاع وحدها تSCAN مساحة أكبر.
         const addUnits = (arr, kind) => (arr || []).forEach(u => {
@@ -16012,7 +16394,15 @@ function createArmyFactory(x,z,ghost=false){
             beam.rotation.z = Math.sin(phase * 0.5) * 0.012;
         });
 
+        updateNuclearWorldShake(now);
+        checkBattleElimination(now);
         updateNuclearSystem(now);
+        if(nuclearDetonationEffect) nuclearDetonationEffect.update(realDt / 1000);
+        for(let i=activeNuclearDetonationEffects.length-1;i>=0;i--){
+            const effect=activeNuclearDetonationEffects[i];
+            effect.update(realDt/1000);
+            if(!effect.running && effect.simTime>26){effect.dispose();activeNuclearDetonationEffects.splice(i,1);}
+        }
         updateWarFogOfWar(now);
         refreshBattlefieldShadows();
         renderer.render(scene, camera);
@@ -16074,7 +16464,7 @@ function createArmyFactory(x,z,ghost=false){
             const artilleryCard=document.getElementById('artillery-build-card');
             if(artilleryCard){artilleryCard.style.display='flex';artilleryCard.classList.toggle('disabled',playerMoney<350||!!activeArtilleryConstructions.some(c=>c.builder===selectedTank));}
             const nuclearCard=document.getElementById('nuclear-silo-build-card');
-            if(nuclearCard){nuclearCard.style.display='flex';nuclearCard.classList.toggle('disabled',playerMoney<2500||!!activeNuclearConstructions.some(c=>c.builder===selectedTank));}
+            if(nuclearCard){nuclearCard.style.display='flex';nuclearCard.classList.toggle('disabled',playerMoney<2000||!!activeNuclearConstructions.some(c=>c.builder===selectedTank));}
             const barracksCard=document.getElementById('barracks-build-card');
             const hasArmyFactory=constructedFactories.some(f=>f&&f.done&&!f.isDestroyed&&f.owner!=='enemy');
             if(barracksCard){
