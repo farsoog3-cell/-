@@ -5030,27 +5030,59 @@ class NuclearDetonationEffect {
     this.camera = options.camera;
     this.controls = options.controls || null;
     this.origin = options.origin ? options.origin.clone() : new THREE.Vector3(0, 0, 0);
-    this.maxParticles = options.maxParticles || 1040;
+    this.padPosition = options.padPosition ? options.padPosition.clone() : new THREE.Vector3(16, 0, -14);
+    this.maxParticles = options.maxParticles || 980;
+    this.maxVisualRadius = options.maxVisualRadius || 110;
     this.onFlashStart = typeof options.onFlashStart === "function" ? options.onFlashStart : null;
     this.onPlumeStart = typeof options.onPlumeStart === "function" ? options.onPlumeStart : null;
     this.onBlastExpand = typeof options.onBlastExpand === "function" ? options.onBlastExpand : null;
-    this.plumeCallbackFired = false;
+    this.owner = options.owner || "player";
     this.flashCallbackFired = false;
-    this.visualScale = 2.68;
-    this.maxVisualRadius = 42;
+    this.plumeCallbackFired = false;
+    this.hideLaunchPad = !!options.hideLaunchPad;
+    this.missileScale = options.missileScale || 1;
+    this.burstSpeed = options.burstSpeed || 1.65;
+    this.burstDuration = options.burstDuration || 2.6;
     this.running = false;
+    this.missilePhase = "idle";
+    this.phaseTimer = 0;
+    this._plumeTimer = 0;
+    this._ringTimer = 0;
+    this.missileStart = new THREE.Vector3();
+    this.missileHover = new THREE.Vector3();
+    this.missileEnd = new THREE.Vector3();
+    this._nozzleOffsets = [0, 1, 2, 3].map((i) => {
+      const a = (i / 4) * Math.PI * 2 + Math.PI * 0.25;
+      // Keep the nozzle point just behind the four visible engine bells; the old -3.35
+      // offset placed the exhaust below the deck and made it invisible.
+      return new THREE.Vector3(Math.cos(a) * 0.88, -2.55, Math.sin(a) * 0.88);
+    });
     this.simTime = 0;
     this.spawnAcc = 0;
+    this.spawnCursor = 0;
     this.smallFlashDone = false;
     this.denseRingTimer = 0;
     this.smallFireRingWaveTimer = 0;
     this.baseTarget = this.controls ? this.controls.target.clone() : new THREE.Vector3(this.origin.x, this.origin.y + 10.5, this.origin.z);
+    this._activeFocus = this.baseTarget.clone();
     this._initOverlay();
     this._initSceneObjects();
   }
+  _isFireRole(role) {
+    return role === "columnFire" || role === "capSpreadFire" || role === "spiralDownFire" || role === "missileFlame";
+  }
+  _getSpeedMultiplier(t) {
+    if (t >= this.burstDuration) return 1.0;
+    const k = Math.max(0, Math.min(1, t / this.burstDuration));
+    return this.burstSpeed * (1 - k * k * (3 - 2 * k)) + k * k * (3 - 2 * k);
+  }
+  _gradualGlow(activeTime, duration) {
+    const p = Math.max(0, Math.min(1, activeTime / Math.max(0.01, duration)));
+    return Math.pow(1 - p, 2.2);
+  }
   _initOverlay() {
     this._lightEl = document.createElement("div");
-    this._lightEl.style.cssText = "position:fixed;inset:0;z-index:999;pointer-events:none;opacity:0;background:radial-gradient(circle at 50% 52%, rgba(255,255,238,1) 0%, rgba(255,235,190,.96) 24%, rgba(255,142,54,.76) 56%, rgba(210,70,12,.24) 82%, rgba(0,0,0,0) 100%);mix-blend-mode:screen";
+    this._lightEl.style.cssText = "position:fixed;inset:0;z-index:2;pointer-events:none;opacity:0;background:radial-gradient(circle at 50% 56%, rgba(255,224,165,0.9) 0%, rgba(255,142,42,0.52) 44%, rgba(220,75,12,0.18) 78%, rgba(0,0,0,0) 100%)";
     document.body.appendChild(this._lightEl);
   }
   _createSmoothCloudTexture() {
@@ -5060,228 +5092,412 @@ class NuclearDetonationEffect {
     const hash = (x, y) => { const s = Math.sin(x * 127.1 + y * 311.7) * 43758.5453123; return s - Math.floor(s); };
     const noise = (x, y) => {
       const ix = Math.floor(x), iy = Math.floor(y), fx = x - ix, fy = y - iy;
-      const ux = fx * fx * (3 - 2 * fx), uy = fy * fy * (3 - 2 * fy);
+      const ux = fx * fx * fx * (fx * (fx * 6 - 15) + 10), uy = fy * fy * fy * (fy * (fy * 6 - 15) + 10);
       const a = hash(ix, iy), b = hash(ix + 1, iy), c = hash(ix, iy + 1), d = hash(ix + 1, iy + 1);
       return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
     };
-    const fbm = (x, y) => { let v = 0, amp = 0.5; for (let i = 0; i < 5; i++) { v += amp * noise(x, y); x *= 2.02; y *= 2.02; amp *= 0.5; } return v; };
+    const fbm = (x, y) => { let v = 0, amp = 0.55, norm = 0; for (let i = 0; i < 4; i++) { v += amp * noise(x, y); norm += amp; x *= 1.85; y *= 1.85; amp *= 0.5; } return v / norm; };
     for (let y = 0; y < size; y++) {
       for (let x = 0; x < size; x++) {
         const nx = (x / size) * 2 - 1, ny = (y / size) * 2 - 1, r = Math.sqrt(nx * nx + ny * ny);
-        const n1 = fbm((x / size) * 4.6 + 1.4, (y / size) * 4.6 + 3.2);
-        const n2 = fbm((x / size) * 9.2 + 6.1, (y / size) * 9.2 + 2.8);
-        const turb = n1 * 0.72 + n2 * 0.28, edgeR = r + (turb - 0.5) * 0.58;
-        let alpha = Math.max(0, 1 - Math.pow(Math.max(0, edgeR), 1.45));
-        alpha = Math.min(1, Math.max(0, Math.pow(alpha, 1.85) * (0.45 + turb * 0.72)));
+        const n1 = fbm((x / size) * 2.6 + 1.4, (y / size) * 2.6 + 3.2);
+        const n2 = fbm((x / size) * 4.8 + 6.1, (y / size) * 4.8 + 2.8);
+        const puff = n1 * 0.78 + n2 * 0.22;
+        const softCore = Math.pow(Math.max(0, 1 - r * r), 1.55);
+        const alpha = Math.min(1, Math.max(0, softCore * (0.46 + puff * 0.84)));
         const idx = (y * size + x) * 4;
-        data[idx] = 255; data[idx + 1] = 248; data[idx + 2] = 238; data[idx + 3] = Math.floor(alpha * 255);
+        data[idx] = 255; data[idx + 1] = 250; data[idx + 2] = 242; data[idx + 3] = Math.floor(alpha * 255);
       }
     }
     ctx.putImageData(img, 0, 0);
     const tex = new THREE.CanvasTexture(canvas); tex.needsUpdate = true; return tex;
   }
+  _createWeatheredPadTextures() {
+    const size = 256, cCan = document.createElement("canvas"), rCan = document.createElement("canvas");
+    cCan.width = cCan.height = rCan.width = rCan.height = size;
+    const cCtx = cCan.getContext("2d"), rCtx = rCan.getContext("2d");
+    const cImg = cCtx.createImageData(size, size), rImg = rCtx.createImageData(size, size);
+    const hash = (x, y) => { const s = Math.sin(x * 127.1 + y * 311.7) * 43758.5453123; return s - Math.floor(s); };
+    const noise = (x, y) => {
+      const ix = Math.floor(x), iy = Math.floor(y), fx = x - ix, fy = y - iy;
+      const ux = fx * fx * (3 - 2 * fx), uy = fy * fy * (3 - 2 * fy);
+      const a = hash(ix, iy), b = hash(ix + 1, iy), c = hash(ix, iy + 1), d = hash(ix + 1, iy + 1);
+      return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
+    };
+    const fbm = (x, y) => { let v = 0, amp = 0.5; for (let i = 0; i < 4; i++) { v += amp * noise(x, y); x *= 2.05; y *= 2.05; amp *= 0.5; } return v; };
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        const u = (x / size) * 7.5, v = (y / size) * 7.5, bN = fbm(u, v), cN = fbm(u * 3.4 + 11.2, v * 3.4 + 4.7), sN = hash(x * 1.7, y * 2.3);
+        let dm = 0; if (cN > 0.62) dm = Math.min(1, (cN - 0.62) * 3.4); if (bN < 0.34) dm = Math.max(dm, (0.34 - bN) * 2.1); if (sN > 0.965) dm = 1;
+        const sb = 196 + (bN - 0.5) * 34, idx = (y * size + x) * 4;
+        cImg.data[idx] = Math.max(12, Math.min(242, sb * (1 - dm * 0.92) + 14 * dm));
+        cImg.data[idx + 1] = Math.max(12, Math.min(245, (sb + 3) * (1 - dm * 0.92) + 14 * dm));
+        cImg.data[idx + 2] = Math.max(14, Math.min(252, (sb + 8) * (1 - dm * 0.92) + 16 * dm));
+        cImg.data[idx + 3] = 255;
+        const rb = Math.max(25, Math.min(240, Math.floor((0.18 + dm * 0.65) * 255)));
+        rImg.data[idx] = rImg.data[idx + 1] = rImg.data[idx + 2] = rb; rImg.data[idx + 3] = 255;
+      }
+    }
+    cCtx.putImageData(cImg, 0, 0); rCtx.putImageData(rImg, 0, 0);
+    const map = new THREE.CanvasTexture(cCan); map.wrapS = map.wrapT = THREE.RepeatWrapping; map.repeat.set(2, 2);
+    const roughnessMap = new THREE.CanvasTexture(rCan); roughnessMap.wrapS = roughnessMap.wrapT = THREE.RepeatWrapping; roughnessMap.repeat.set(2, 2);
+    return { map, roughnessMap };
+  }
+  _createInnerRetractingPad() {
+    const pad = new THREE.Group();
+    this._padTex = this._createWeatheredPadTextures();
+    const silverMat = new THREE.MeshStandardMaterial({ color: 0xdce2ea, map: this._padTex.map, roughnessMap: this._padTex.roughnessMap, roughness: 0.34, metalness: 0.88 });
+    const outerBase = new THREE.Mesh(new THREE.CylinderGeometry(5.0, 5.35, 0.45, 44), silverMat); outerBase.position.y = 0.225; pad.add(outerBase);
+    const rimWall = new THREE.Mesh(new THREE.CylinderGeometry(3.55, 3.72, 0.84, 44, 1, true), silverMat); rimWall.position.y = 0.84; pad.add(rimWall);
+    const rimTop = new THREE.Mesh(new THREE.RingGeometry(2.35, 3.68, 44), silverMat); rimTop.rotation.x = -Math.PI / 2; rimTop.position.y = 1.26; pad.add(rimTop);
+    const doorGeo = new THREE.BoxGeometry(1.85, 0.14, 4.1);
+    const leftDoor = new THREE.Mesh(doorGeo, silverMat); leftDoor.position.set(-1.18, 1.15, 0);
+    const rightDoor = new THREE.Mesh(doorGeo, silverMat); rightDoor.position.set(1.18, 1.15, 0);
+    pad.add(leftDoor, rightDoor);
+    pad.userData = { leftDoor, rightDoor };
+    return pad;
+  }
+  _createSilverMissile() {
+    const g = new THREE.Group();
+    const silver = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.25, metalness: 0.85 });
+    const mid = new THREE.MeshStandardMaterial({ color: 0x94a3b8, roughness: 0.32, metalness: 0.8 });
+    const dark = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.5, metalness: 0.75 });
+    const accent = new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.45, metalness: 0.3 });
+    const s1 = new THREE.Mesh(new THREE.CylinderGeometry(0.62, 0.68, 2.4, 28), silver); s1.position.y = -1.2; g.add(s1);
+    const r1 = new THREE.Mesh(new THREE.CylinderGeometry(0.65, 0.65, 0.22, 28), dark); r1.position.y = 0.05; g.add(r1);
+    const s2 = new THREE.Mesh(new THREE.CylinderGeometry(0.58, 0.62, 2.6, 28), silver); s2.position.y = 1.45; g.add(s2);
+    const r2 = new THREE.Mesh(new THREE.CylinderGeometry(0.6, 0.6, 0.2, 28), accent); r2.position.y = 2.82; g.add(r2);
+    const s3 = new THREE.Mesh(new THREE.CylinderGeometry(0.56, 0.58, 1.25, 28), mid); s3.position.y = 3.5; g.add(s3);
+    const sphereNose = new THREE.Mesh(new THREE.SphereGeometry(0.57, 28, 22), silver); sphereNose.position.y = 4.15; g.add(sphereNose);
+    for (let i = 0; i < 4; i++) {
+      const a = (i / 4) * Math.PI * 2 + Math.PI * 0.25, sub = new THREE.Group();
+      sub.position.set(Math.cos(a) * 0.88, -2.55, Math.sin(a) * 0.88);
+      const sb = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.2, 1.55, 16), mid);
+      const st = new THREE.Mesh(new THREE.SphereGeometry(0.185, 16, 12), accent); st.position.y = 0.78;
+      sub.add(sb, st); g.add(sub);
+    }
+    return g;
+  }
   _initSceneObjects() {
-    this.rootGroup = new THREE.Group(); this.rootGroup.position.copy(this.origin); this.rootGroup.scale.setScalar(this.visualScale); this.scene.add(this.rootGroup);
-    // Local warm light illuminates nearby ground and wall materials without a full-screen wash.
-    this.fireLight = new THREE.PointLight(0xff8738, 0, 76, 2);
-    this.fireLight.position.set(this.origin.x, this.origin.y + 8, this.origin.z);
-    this.fireLight.castShadow = false;
-    this.scene.add(this.fireLight);
+    this.rootGroup = new THREE.Group(); this.rootGroup.position.copy(this.origin); this.scene.add(this.rootGroup);
+    this._glowLight = new THREE.PointLight(0xff7b1c, 0, 85, 1.6); this._glowLight.position.set(0, 5, 0); this.rootGroup.add(this._glowLight);
+    this.launchPad = this._createInnerRetractingPad(); this.launchPad.position.copy(this.padPosition); this.launchPad.visible = !this.hideLaunchPad; this.scene.add(this.launchPad);
+    this.parkedMissile = this._createSilverMissile(); this.parkedMissile.scale.setScalar(this.missileScale); this.parkedMissile.position.set(this.padPosition.x, this.padPosition.y - 8.4, this.padPosition.z); this.parkedMissile.visible = false; this.scene.add(this.parkedMissile);
     this.cloudTex = this._createSmoothCloudTexture();
-    this.smallFireFlashSprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: this.cloudTex, color: 0xff8a24, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending }));
-    this.smallFireFlashSprite.position.set(0, 1.4, 0); this.smallFireFlashSprite.visible = false; this.rootGroup.add(this.smallFireFlashSprite);
+    this.missileMesh = this._createSilverMissile(); this.missileMesh.scale.setScalar(this.missileScale); this.missileMesh.visible = false; this.scene.add(this.missileMesh);
+    this.smallFireFlashSprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: this.cloudTex, color: 0xffb347, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending }));
+    this.smallFireFlashSprite.position.set(0, 1.4, 0); this.smallFireFlashSprite.visible = false; this.smallFireFlashSprite.renderOrder = 5; this.rootGroup.add(this.smallFireFlashSprite);
     this.particleGroup = new THREE.Group(); this.rootGroup.add(this.particleGroup);
     this.particles = [];
     for (let i = 0; i < this.maxParticles; i++) {
-      const mat = new THREE.SpriteMaterial({ map: this.cloudTex, color: 0xffffff, transparent: true, opacity: 0, depthWrite: false });
+      const mat = new THREE.SpriteMaterial({ map: this.cloudTex, color: 0xffffff, transparent: true, opacity: 0, depthWrite: false, blending: THREE.NormalBlending });
       const sp = new THREE.Sprite(mat); sp.visible = false; this.particleGroup.add(sp);
       this.particles.push({ sp, mat, active: false, age: 0, maxAge: 6, pos: new THREE.Vector3(), vel: new THREE.Vector3(), size: 4, rotSpeed: 0, role: "columnFire", spiralSide: 1, spiralPhase: 0 });
     }
   }
+  _setDoors(r) {
+    const c = Math.max(0, Math.min(1, r)), s = c * 1.35, d = c * 0.24;
+    if (this.launchPad.userData.leftDoor && this.launchPad.userData.rightDoor) {
+      this.launchPad.userData.leftDoor.position.set(-1.18 + s, 1.15 - d, 0);
+      this.launchPad.userData.rightDoor.position.set(1.18 - s, 1.15 - d, 0);
+    }
+  }
+  _allocSlot() {
+    for (let off = 0; off < this.maxParticles; off++) {
+      const idx = (this.spawnCursor + off) % this.maxParticles;
+      if (!this.particles[idx].active) { this.spawnCursor = (idx + 1) % this.maxParticles; return this.particles[idx]; }
+    }
+    const fb = this.particles[this.spawnCursor]; this.spawnCursor = (this.spawnCursor + 1) % this.maxParticles; return fb;
+  }
   _spawn(role, pos, vel, size, maxAge, extra) {
-    const p = this.particles.find(item => !item.active); if (!p) return;
+    const p = this._allocSlot(); if (!p) return;
+    const fire = this._isFireRole(role);
     p.active = true; p.role = role; p.age = 0; p.maxAge = maxAge; p.pos.copy(pos); p.vel.copy(vel); p.size = size;
-    p.rotSpeed = (Math.random() - 0.5) * 0.32; p.spiralSide = (extra && extra.side) || 1; p.spiralPhase = (extra && extra.phase) || 0;
+    p.rotSpeed = (Math.random() - 0.5) * 0.16; p.spiralSide = (extra && extra.side) || 1; p.spiralPhase = (extra && extra.phase) || 0;
     p.mat.rotation = Math.random() * Math.PI * 2;
-    p.mat.blending = (role === "columnFire" || role === "capSpreadFire" || role === "spiralDownFire") ? THREE.AdditiveBlending : THREE.NormalBlending;
-    p.sp.position.copy(p.pos); p.sp.scale.setScalar(size * 0.35); p.sp.visible = true;
+    p.mat.blending = fire ? THREE.AdditiveBlending : THREE.NormalBlending;
+    p.sp.renderOrder = fire ? 4 : 1;
+    p.sp.position.copy(p.pos); p.sp.scale.setScalar(size * 0.72); p.sp.visible = true;
+  }
+  _emitAttachedRings(center, radius, downV, outV, scaleBase) {
+    const count = 64;
+    for (let i = 0; i < count; i++) {
+      const a = (i / count) * Math.PI * 2 + (Math.random() - 0.5) * 0.07, r = radius * (0.65 + Math.random() * 0.35);
+      const px = center.x + Math.cos(a) * r - this.origin.x, pz = center.z + Math.sin(a) * r - this.origin.z, py = Math.max(0.68, center.y - this.origin.y);
+      this._spawn("glossyFlightSmoke", new THREE.Vector3(px, py, pz), new THREE.Vector3(Math.cos(a) * outV, downV, Math.sin(a) * outV), scaleBase + Math.random() * 1.6, 4.8);
+      if (i % 2 === 0) this._spawn("missileFlame", new THREE.Vector3(px, py, pz), new THREE.Vector3(Math.cos(a) * outV * 0.42, downV * 0.75, Math.sin(a) * outV * 0.42), scaleBase * 0.92, 0.85);
+    }
+  }
+  _emitNozzlePlume() {
+    if (!this.missileMesh || !this.missileMesh.visible) return;
+    this.missileMesh.updateMatrixWorld(true);
+    for (let s = 0; s < this._nozzleOffsets.length; s++) {
+      const wn = this._nozzleOffsets[s].clone().applyMatrix4(this.missileMesh.matrixWorld);
+      const lx = wn.x - this.origin.x, ly = Math.max(0.72, wn.y - this.origin.y), lz = wn.z - this.origin.z;
+      // Each of the four engines now emits a bright flame core plus thick dark-grey exhaust.
+      for (let i = 0; i < 5; i++) {
+        const a = Math.random() * Math.PI * 2, r = Math.random() * 0.82;
+        this._spawn("glossyFlightSmoke", new THREE.Vector3(lx + Math.cos(a) * r, ly, lz + Math.sin(a) * r), new THREE.Vector3(Math.cos(a) * 0.62, -0.95 - Math.random() * 0.58, Math.sin(a) * 0.62), 11.5 + Math.random() * 4.2, 4.8 + Math.random() * 1.1);
+      }
+      for (let f = 0; f < 2; f++) {
+        this._spawn("missileFlame", new THREE.Vector3(lx + (Math.random() - .5) * .22, ly, lz + (Math.random() - .5) * .22), new THREE.Vector3((Math.random() - 0.5) * 0.3, -2.25 - Math.random() * 0.65, (Math.random() - 0.5) * 0.3), 7.0 + Math.random() * 2.4, 0.85 + Math.random() * 0.25);
+      }
+    }
+  }
+  _enterPhase(nextPhase) {
+    this.missilePhase = nextPhase; this.phaseTimer = 0; this._plumeTimer = 0; this._ringTimer = 0;
+    if (nextPhase === "rising_slow" || nextPhase === "diving") this._emitNozzlePlume();
   }
   _emitDenseRing(activeTime) {
-    const count = 42, speed = 1.75 + Math.min(activeTime * 0.45, 1.8);
+    const count = 76, speed = 1.7 + Math.min(activeTime * 0.36, 1.5);
     for (let i = 0; i < count; i++) {
-      const a = (i / count) * Math.PI * 2 + (Math.random() - 0.5) * 0.08, r = 1.4 + (Math.random() - 0.5) * 0.45, dark = i % 2 === 0;
-      this._spawn(dark ? "denseGroundDark" : "denseGroundSilver", new THREE.Vector3(Math.cos(a) * r, 0.72 + Math.random() * 0.45, Math.sin(a) * r), new THREE.Vector3(Math.cos(a) * speed, 0.04 + Math.random() * 0.04, Math.sin(a) * speed), 5.2 + Math.random() * 1.6, 5.6 + Math.random() * 1.2);
+      const a = (i / count) * Math.PI * 2 + (Math.random() - 0.5) * 0.08, r = 3.0 + (Math.random() - 0.5) * 0.9, dark = i % 2 === 0;
+      this._spawn(dark ? "denseGroundDark" : "denseGroundSilver", new THREE.Vector3(Math.cos(a) * r, 0.85 + Math.random() * 0.55, Math.sin(a) * r), new THREE.Vector3(Math.cos(a) * speed, 0.08 + Math.random() * 0.06, Math.sin(a) * speed), 7.4 + Math.random() * 2.0, 6.8 + Math.random() * 1.4);
     }
   }
   _emitSmallRing() {
-    const count = 22, rad = 1.9;
+    const count = 42, rad = 3.6;
     for (let i = 0; i < count; i++) {
       const a = (i / count) * Math.PI * 2 + (Math.random() - 0.5) * 0.12, dark = i % 2 === 0;
-      this._spawn(dark ? "smallFireRingDark" : "smallFireRingSilver", new THREE.Vector3(Math.cos(a) * rad, 0.75 + Math.random() * 0.4, Math.sin(a) * rad), new THREE.Vector3(Math.cos(a) * 0.22, 1.45 + Math.random() * 0.3, Math.sin(a) * 0.22), 3.4 + Math.random() * 1.1, 4.2 + Math.random() * 1.2);
+      this._spawn(dark ? "smallFireRingDark" : "smallFireRingSilver", new THREE.Vector3(Math.cos(a) * rad, 0.85 + Math.random() * 0.45, Math.sin(a) * rad), new THREE.Vector3(Math.cos(a) * 0.22, 1.45 + Math.random() * 0.3, Math.sin(a) * 0.22), 5.0 + Math.random() * 1.3, 5.0 + Math.random() * 1.2);
     }
   }
   _colRadius(y, maxH) {
     const h = Math.max(0, Math.min(1, y / Math.max(1, maxH)));
-    if (h < 0.55) { const t = h / 0.55, s = t * t * (3 - 2 * t); return 5.4 * (1 - s) + 0.58 * s; }
-    return 0.58 + Math.pow((h - 0.55) / 0.45, 1.15) * 1.25;
+    if (h < 0.55) { const t = h / 0.55, s = t * t * (3 - 2 * t); return 18.5 * (1 - s) + 2.1 * s; }
+    return 2.1 + Math.pow((h - 0.55) / 0.45, 1.15) * 4.2;
   }
-  trigger(newOrigin = null, owner = "player") {
+  launchFromPad(targetPoint, owner = this.owner) {
+    if (!targetPoint || this.missilePhase !== "idle" || this.running) return false;
+    this.owner = owner || "player";
+    this.missileEnd.copy(targetPoint);
+    this.missileStart.set(this.padPosition.x, this.padPosition.y + 9.15, this.padPosition.z);
+    const dXZ = Math.hypot(this.missileEnd.x - this.missileStart.x, this.missileEnd.z - this.missileStart.z);
+    this.missileHover.set(this.missileEnd.x, Math.max(this.padPosition.y + 28, this.missileEnd.y + 28, dXZ * 0.45 + this.padPosition.y + 20), this.missileEnd.z);
+    this.missilePhase = "opening"; this.phaseTimer = 0; this._ringTimer = 0; this._plumeTimer = 0;
+    this._setDoors(0);
+    this.parkedMissile.visible = false;
+    this.missileMesh.visible = true;
+    this.missileMesh.quaternion.identity();
+    this.missileMesh.position.set(this.padPosition.x, this.padPosition.y - 8.4, this.padPosition.z);
+    return true;
+  }
+  trigger(newOrigin = null, owner = this.owner) {
     if (newOrigin) { this.origin.copy(newOrigin); this.rootGroup.position.copy(this.origin); }
     this.owner = owner || "player";
-    this.fireLight.position.set(this.origin.x, this.origin.y + 8, this.origin.z);
-    this.reset(); this.running = true; this.denseRingTimer = 0.85; this.smallFireRingWaveTimer = 0.6;
+    this._activeFocus.set(this.origin.x, this.origin.y + 10.5, this.origin.z);
+    this.reset();
+    this.running = true;
+    this.denseRingTimer = 0.65;
+    this.smallFireRingWaveTimer = 0.58;
+    this._emitDenseRing(0);
+    this._emitSmallRing();
   }
   reset() {
-    this.running = false; this.simTime = 0; this.spawnAcc = 0; this.denseRingTimer = 0; this.smallFireRingWaveTimer = 0; this.smallFlashDone = false;
+    this.running = false; this.missilePhase = "idle"; this.phaseTimer = 0; this._plumeTimer = 0; this._ringTimer = 0;
+    this.flashCallbackFired = false; this.plumeCallbackFired = false;
+    this._setDoors(0); this.missileMesh.visible = false; this.parkedMissile.visible = false; this.parkedMissile.position.set(this.padPosition.x, this.padPosition.y - 8.4, this.padPosition.z);
+    this.simTime = 0; this.spawnAcc = 0; this.spawnCursor = 0; this.denseRingTimer = 0; this.smallFireRingWaveTimer = 0; this.smallFlashDone = false;
     this.smallFireFlashSprite.visible = false; this.smallFireFlashSprite.material.opacity = 0;
-    this.flashCallbackFired = false;
-    this.plumeCallbackFired = false;
+    if (this._glowLight) this._glowLight.intensity = 0;
     if (this._lightEl) this._lightEl.style.opacity = "0";
-    if (this.fireLight) this.fireLight.intensity = 0;
     if (this.controls) this.controls.target.copy(this.baseTarget);
     for (let i = 0; i < this.particles.length; i++) { this.particles[i].active = false; this.particles[i].sp.visible = false; }
   }
+  dispose() {
+    this.reset();
+    if (this._lightEl && this._lightEl.parentNode) this._lightEl.parentNode.removeChild(this._lightEl);
+    this.smallFireFlashSprite.material.dispose();
+    for (let i = 0; i < this.particles.length; i++) this.particles[i].mat.dispose();
+    if (this.cloudTex) this.cloudTex.dispose();
+    if (this._padTex) { this._padTex.map.dispose(); this._padTex.roughnessMap.dispose(); }
+    if (this.missileMesh && this.missileMesh.parent) this.missileMesh.parent.remove(this.missileMesh);
+    if (this.parkedMissile && this.parkedMissile.parent) this.parkedMissile.parent.remove(this.parkedMissile);
+    if (this.launchPad && this.launchPad.parent) this.launchPad.parent.remove(this.launchPad);
+    if (this.rootGroup && this.rootGroup.parent) this.rootGroup.parent.remove(this.rootGroup);
+  }
   update(dt) {
-    if (!this.running || dt <= 0) return;
-    const step = Math.min(dt * 1.12, 0.05);
-    this.simTime += step; this.spawnAcc += step; this.denseRingTimer += step; this.smallFireRingWaveTimer += step;
-    if (!this.smallFlashDone) {
-      const fp = Math.min(1, this.simTime / 0.75); this.smallFireFlashSprite.visible = true;
-      this.smallFireFlashSprite.scale.setScalar(3.2 + Math.pow(fp, 0.7) * 4.8);
-      this.smallFireFlashSprite.material.opacity = Math.sin(fp * Math.PI) * 0.95;
-      if (this.simTime >= 0.75) { this.smallFlashDone = true; this.smallFireFlashSprite.visible = false; this.smallFireFlashSprite.material.opacity = 0; }
+    if (dt <= 0) return;
+    const rawStep = Math.min(dt, 0.05);
+    if (this.missilePhase !== "idle") {
+      this.phaseTimer += rawStep;
+      if (this.missilePhase === "opening") {
+        // The hatch opens, then the missile rises from below ground through the silo shaft.
+        const p = Math.min(1, this.phaseTimer / 1.75);
+        const doorP = Math.min(1, this.phaseTimer / 0.62);
+        const eased = p * p * (3 - 2 * p);
+        this._setDoors(doorP);
+        this.missileMesh.visible = true;
+        this.missileMesh.position.set(this.missileStart.x, this.padPosition.y - 8.4 + eased * (this.missileStart.y - (this.padPosition.y - 8.4)), this.missileStart.z);
+        if (p > 0.88) { this._plumeTimer += rawStep; if (this._plumeTimer >= 0.055) { this._plumeTimer = 0; this._emitNozzlePlume(); } }
+        if (p >= 1) {
+          this.missileMesh.position.set(this.missileStart.x, this.missileStart.y, this.missileStart.z);
+          this._emitAttachedRings(new THREE.Vector3(this.padPosition.x, this.padPosition.y + 2.6, this.padPosition.z), 2.0, -1.45, 1.45, 8.0);
+          this._enterPhase("rising_slow");
+        }
+      } else if (this.missilePhase === "rising_slow") {
+        const p = Math.min(1, this.phaseTimer / 2.85);
+        this.missileMesh.position.set(this.missileStart.x, this.missileStart.y + Math.pow(p, 1.2) * (this.missileHover.y - this.missileStart.y), this.missileStart.z);
+        if (p > 0.35) this._setDoors(1 - Math.min(1, (p - 0.35) / 0.55));
+        this._ringTimer += rawStep; if (this._ringTimer >= 0.26 && p < 0.88) { this._ringTimer = 0; this._emitAttachedRings(new THREE.Vector3(this.missileStart.x, Math.max(0.9, this.missileMesh.position.y - 3.3), this.missileStart.z), 1.05 + p * 1.25, -1.75, 1.2, 5.4); }
+        this._plumeTimer += rawStep; if (this._plumeTimer >= 0.055) { this._plumeTimer = 0; this._emitNozzlePlume(); }
+        if (p >= 1) { this._setDoors(0); this._enterPhase("transit"); }
+      } else if (this.missilePhase === "transit") {
+        const p = Math.min(1, this.phaseTimer / 1.25);
+        this.missileMesh.position.set(this.missileStart.x + (this.missileHover.x - this.missileStart.x) * p, this.missileHover.y, this.missileStart.z + (this.missileHover.z - this.missileStart.z) * p);
+        this._plumeTimer += rawStep; if (this._plumeTimer >= 0.055) { this._plumeTimer = 0; this._emitNozzlePlume(); }
+        if (p >= 1) { this._enterPhase("diving"); }
+      } else if (this.missilePhase === "diving") {
+        const p = Math.min(1, this.phaseTimer / 1.15);
+        const curY = this.missileHover.y * (1 - p * p) + (this.missileEnd.y + 10.2) * (p * p);
+        this.missileMesh.position.set(this.missileEnd.x, curY, this.missileEnd.z);
+        this.missileMesh.quaternion.setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI);
+        this._ringTimer += rawStep; if (this._ringTimer >= 0.2) { this._ringTimer = 0; this._emitAttachedRings(new THREE.Vector3(this.missileEnd.x, Math.max(0.9, curY * 0.45), this.missileEnd.z), 1.15 + p * 1.2, -1.8, 1.25, 5.2); }
+        this._plumeTimer += rawStep; if (this._plumeTimer >= 0.055) { this._plumeTimer = 0; this._emitNozzlePlume(); }
+        if (p >= 1) { this.missilePhase = "idle"; this.missileMesh.visible = false; explodeNuclearMissile(this.missileEnd, this.owner); }
+      }
     }
-    // Camera shake begins at the same instant the nuclear flash appears.
+    if (!this.running) return;
+    const step = Math.min(rawStep * this._getSpeedMultiplier(this.simTime), 0.085);
+    this.simTime += step; this.spawnAcc += step; this.denseRingTimer += step; this.smallFireRingWaveTimer += step;
     if (!this.flashCallbackFired && this.simTime >= 0.025) {
       this.flashCallbackFired = true;
       if (this.onFlashStart) this.onFlashStart(this.origin, this.owner);
     }
-    const flashProgress = Math.min(1, this.simTime / 0.75);
-    const flashEnvelope = this.simTime <= 0.75 ? Math.sin(flashProgress * Math.PI) : 0;
-    if (this._lightEl) this._lightEl.style.opacity = String(Math.max(0, flashEnvelope * 0.98));
-    if (this.fireLight) {
-      const lightAge = this.simTime - 1.45;
-      const lightEnvelope = lightAge < 0 ? 0 : (lightAge < 0.35 ? lightAge / 0.35 : Math.max(0, 1 - Math.max(0, lightAge - 1.1) / 5.2));
-      const flicker = 0.88 + Math.sin(this.simTime * 18) * 0.07 + Math.sin(this.simTime * 31) * 0.05;
-      this.fireLight.intensity = Math.max(0, 48 * lightEnvelope * flicker);
-      this.fireLight.position.set(this.origin.x, this.origin.y + 8 + Math.sin(this.simTime * 3) * 1.2, this.origin.z);
-    }
-    // Start the fire plume and the destructive pressure front almost together with the flash.
-    // Damage is real gameplay damage, not merely a visual ring.
-    if (this.simTime < 0.018) return;
-    if (!this.plumeCallbackFired) {
+    if (!this.plumeCallbackFired && this.simTime >= 0.018) {
       this.plumeCallbackFired = true;
       if (this.onPlumeStart) this.onPlumeStart(this.origin, this.owner);
     }
-    const activeTime = Math.max(0, this.simTime - 0.018);
-    // Invisible expanding blast front: it begins immediately and expands in sync with smoke/fire.
-    if (this.onBlastExpand && activeTime >= 0 && activeTime <= 2.35) {
-      const grow = Math.min(1, activeTime / 2.35);
+    if (this.onBlastExpand && this.simTime >= 0.018 && this.simTime <= 2.368) {
+      const grow = Math.min(1, (this.simTime - 0.018) / 2.35);
       const eased = grow * grow * (3 - 2 * grow);
-      this.onBlastExpand(this.origin, this.owner, 6 + 36 * eased);
+      this.onBlastExpand(this.origin, this.owner, 10 + 68 * eased);
     }
-    const globalSmokeEndFade = Math.max(0, 1 - Math.max(0, (activeTime - 11.0) / 7.0));
-    const riseProg = Math.min(1, activeTime / 5.0), capCenterY = 8.2 + riseProg * 5.8, columnTopY = capCenterY + 0.6;
-    if (activeTime < 7.5 && this.denseRingTimer > 0.85) { this.denseRingTimer = 0; this._emitDenseRing(activeTime); }
-    if (activeTime < 11.5 && this.smallFireRingWaveTimer > 0.65) { this.smallFireRingWaveTimer = 0; this._emitSmallRing(); }
-    if (this.spawnAcc > 0.044) {
+    if (!this.smallFlashDone && this.simTime <= 0.85) {
+      const fp = this.simTime / 0.85; this.smallFireFlashSprite.visible = true;
+      this.smallFireFlashSprite.scale.setScalar(3.8 + Math.pow(fp, 0.7) * 5.8);
+      this.smallFireFlashSprite.material.opacity = Math.min(1, fp * 5.0) * Math.pow(1 - fp, 1.8) * 1.0;
+      if (this.simTime >= 0.85) { this.smallFlashDone = true; this.smallFireFlashSprite.visible = false; this.smallFireFlashSprite.material.opacity = 0; }
+    }
+    let lightAlpha = 0;
+    if (this.simTime >= 0.1 && this.simTime <= 3.2) {
+      const lp = (this.simTime - 0.1) / 3.1;
+      lightAlpha = Math.min(1, lp * 4.5) * Math.pow(1 - lp, 2.2) * 0.9;
+    }
+    if (this._lightEl) this._lightEl.style.opacity = lightAlpha.toFixed(3);
+    if (this.simTime < 0.05) return;
+    const activeTime = this.simTime - 0.05;
+    const globalSmokeEndFade = Math.max(0, 1 - Math.max(0, (activeTime - 11.5) / 7.5));
+    const glowFade = this._gradualGlow(activeTime, 15.0);
+    if (this._glowLight) {
+      this._glowLight.position.set(0, 4.5 + Math.min(8, activeTime * 1.3), 0);
+      this._glowLight.intensity = glowFade * 9.2;
+    }
+    if (this.controls) {
+      if (activeTime < 2.2) { const sh = (1 - activeTime / 2.2) * 0.42; this.controls.target.set(this._activeFocus.x + (Math.random() - 0.5) * sh, this._activeFocus.y + (Math.random() - 0.5) * sh, this._activeFocus.z + (Math.random() - 0.5) * sh); }
+      else this.controls.target.lerp(this._activeFocus, 0.08);
+    }
+    const riseProg = Math.min(1, activeTime / 6.8), capCenterY = 18.0 + riseProg * 15.0, columnTopY = capCenterY + 3.2;
+    if (activeTime < 8.0 && this.denseRingTimer > 0.65) { this.denseRingTimer = 0; this._emitDenseRing(activeTime); }
+    if (activeTime < 12.0 && this.smallFireRingWaveTimer > 0.58) { this.smallFireRingWaveTimer = 0; this._emitSmallRing(); }
+    if (this.spawnAcc > 0.036) {
       this.spawnAcc = 0;
       if (activeTime < 13.0) {
         const y = 0.35 + Math.random() * (columnTopY - 0.35), maxR = this._colRadius(y, columnTopY), r = Math.sqrt(Math.random()) * maxR, a = Math.random() * Math.PI * 2;
         const rv = (y / Math.max(1, columnTopY)) < 0.55 ? -0.35 : 0.22;
-        this._spawn("columnFire", new THREE.Vector3(Math.cos(a) * r, y, Math.sin(a) * r), new THREE.Vector3(Math.cos(a) * rv, 1.7 + Math.random() * 0.45, Math.sin(a) * rv), 2.8 + maxR * 0.56 + Math.random() * 1.0, 3.5 + Math.random() * 1.4);
+        this._spawn("columnFire", new THREE.Vector3(Math.cos(a) * r, y, Math.sin(a) * r), new THREE.Vector3(Math.cos(a) * rv, 2.0 + Math.random() * 0.55, Math.sin(a) * rv), 8.0 + maxR * 1.05 + Math.random() * 3.0, 5.2 + Math.random() * 2.4);
       }
-      if (activeTime > 0.2 && activeTime < 14.0 && globalSmokeEndFade > 0.01) {
-        const side = Math.random() < 0.5 ? 1 : -1, isFire = Math.random() < 0.45;
-        this._spawn(isFire ? "spiralDownFire" : (Math.random() < 0.5 ? "spiralDownSilver" : "spiralDownBlack"), new THREE.Vector3(side * (1.4 + Math.random() * 2.6), capCenterY - 0.5 + Math.random() * 3.0, (Math.random() - 0.5) * 2.2), new THREE.Vector3(side * (1.15 + Math.random() * 0.55), -(1.35 + Math.random() * 0.55), (Math.random() - 0.5) * 0.85), (isFire ? 3.8 : 5.6) + Math.random() * 2.0, 3.6 + Math.random() * 1.6, { side, phase: Math.random() * Math.PI * 2 });
+      if (activeTime > 0.1 && activeTime < 14.5 && globalSmokeEndFade > 0.01) {
+        const side = Math.random() < 0.5 ? 1 : -1, isFire = Math.random() < 0.38;
+        this._spawn(isFire ? "spiralDownFire" : (Math.random() < 0.45 ? "spiralDownSilver" : "spiralDownBlack"), new THREE.Vector3(side * (2.2 + Math.random() * 4.2), capCenterY - 0.8 + Math.random() * 4.2, (Math.random() - 0.5) * 3.4), new THREE.Vector3(side * (1.35 + Math.random() * 0.55), -(1.35 + Math.random() * 0.55), (Math.random() - 0.5) * 0.95), (isFire ? 6.0 : 10.5) + Math.random() * 3.0, 5.0 + Math.random() * 2.0, { side, phase: Math.random() * Math.PI * 2 });
       }
-      if (activeTime > 0.2 && activeTime < 16.5 && globalSmokeEndFade > 0.01) {
-        const a = Math.random() * Math.PI * 2, rad = Math.sqrt(Math.random()) * 6.2, py = capCenterY + (Math.random() - 0.3) * 4.2, outV = 0.58 + Math.random() * 0.42;
+      if (activeTime > 0.1 && activeTime < 17.0 && globalSmokeEndFade > 0.01) {
+        const a = Math.random() * Math.PI * 2, rad = Math.sqrt(Math.random()) * 24.5, py = capCenterY + (Math.random() - 0.3) * 10.5, outV = 0.88 + Math.random() * 0.72;
         const vel = new THREE.Vector3(Math.cos(a) * outV, 0.52 + Math.random() * 0.28, Math.sin(a) * outV), pos = new THREE.Vector3(Math.cos(a) * rad, py, Math.sin(a) * rad);
-        this._spawn(Math.random() < 0.52 ? "capSilver" : "capBlack", pos, vel, 5.8 + Math.random() * 2.6, 8.5 + Math.random() * 3.0);
-        if (activeTime < 13.5 && Math.random() < 0.58) this._spawn("capSpreadFire", pos.clone().add(new THREE.Vector3((Math.random() - 0.5) * 1.4, (Math.random() - 0.5) * 1.2, (Math.random() - 0.5) * 1.4)), vel.clone().multiplyScalar(1.08), 4.4 + Math.random() * 2.0, 5.6 + Math.random() * 2.2);
+        this._spawn(Math.random() < 0.45 ? "capSilver" : "capBlack", pos, vel, 17.0 + Math.random() * 6.0, 12.0 + Math.random() * 5.0);
+        if (activeTime < 13.5 && Math.random() < 0.55) this._spawn("capSpreadFire", pos.clone().add(new THREE.Vector3((Math.random() - 0.5) * 1.4, (Math.random() - 0.5) * 1.2, (Math.random() - 0.5) * 1.4)), vel.clone().multiplyScalar(1.08), 4.9 + Math.random() * 2.0, 5.6 + Math.random() * 2.2);
       }
     }
     for (let i = 0; i < this.particles.length; i++) {
       const p = this.particles[i]; if (!p.active) continue;
       p.age += step; if (p.age >= p.maxAge) { p.active = false; p.sp.visible = false; continue; }
       const t = p.age / p.maxAge;
-      if (p.role === "denseGroundSilver" || p.role === "denseGroundDark") { p.pos.addScaledVector(p.vel, step); p.pos.y = Math.max(0.65, p.pos.y); }
+      const lifeGlow = Math.pow(1 - t, 1.8);
+      if (p.role === "glossyFlightSmoke") { p.pos.addScaledVector(p.vel, step); p.pos.y = Math.max(0.75, p.pos.y); p.sp.position.copy(p.pos); p.sp.scale.setScalar(p.size * (1.05 + Math.pow(t, 0.55) * 1.75)); p.mat.color.setRGB(0.19, 0.20, 0.22); p.mat.opacity = Math.min(1, t * 9.0) * Math.pow(1 - t, 1.05) * 0.94; p.mat.rotation += p.rotSpeed * step; continue; }
+      if (p.role === "missileFlame") { p.pos.addScaledVector(p.vel, step); p.pos.y = Math.max(0.65, p.pos.y); p.sp.position.copy(p.pos); p.sp.scale.setScalar(p.size * (0.78 + (1 - t) * 0.62)); p.mat.color.setRGB(1.0, Math.max(0.34, 0.34 + lifeGlow * 0.58), Math.max(0.08, 0.08 + lifeGlow * 0.24)); p.mat.opacity = Math.min(1, t * 7.0) * Math.pow(1 - t, 1.5) * 0.98; continue; }
+      if (p.role === "denseGroundSilver" || p.role === "denseGroundDark") { p.pos.addScaledVector(p.vel, step); p.pos.y = Math.max(0.8, p.pos.y); }
       else if (p.role === "smallFireRingSilver" || p.role === "smallFireRingDark") { p.vel.x *= 1 - step * 0.5; p.vel.z *= 1 - step * 0.5; p.pos.addScaledVector(p.vel, step); }
       else if (p.role === "spiralDownFire" || p.role === "spiralDownSilver" || p.role === "spiralDownBlack") {
-        p.pos.x += (p.vel.x + Math.sin(p.age * 5.5 + p.spiralPhase) * 1.75 * 0.55 * p.spiralSide) * step;
+        p.pos.x += (p.vel.x + Math.sin(p.age * 3.4 + p.spiralPhase) * 1.1 * 0.45 * p.spiralSide) * step;
         p.pos.y += p.vel.y * step;
-        p.pos.z += (p.vel.z + Math.cos(p.age * 5.5 + p.spiralPhase) * 1.55 * p.spiralSide * 0.55) * step;
-        if (p.pos.y < 3.5) p.pos.x += p.spiralSide * step * 1.35;
-        if (p.pos.y < 0.45) p.pos.y = 0.45;
+        p.pos.z += (p.vel.z + Math.cos(p.age * 3.4 + p.spiralPhase) * 1.0 * p.spiralSide * 0.45) * step;
+        if (p.pos.y < 3.5) p.pos.x += p.spiralSide * step * 1.1;
+        if (p.pos.y < 0.65) p.pos.y = 0.65;
       } else {
         p.vel.multiplyScalar(1 - step * 0.14);
         if ((p.role === "capSilver" || p.role === "capBlack" || p.role === "capSpreadFire") && t > 0.35) p.vel.y -= step * 0.18;
-        p.pos.addScaledVector(p.vel, step); if (p.pos.y < 0.45) p.pos.y = 0.45;
+        p.pos.addScaledVector(p.vel, step); if (p.pos.y < 0.65) p.pos.y = 0.65;
         if (p.role === "columnFire") {
           const targetR = this._colRadius(p.pos.y, columnTopY), curR = Math.sqrt(p.pos.x * p.pos.x + p.pos.z * p.pos.z);
           if (curR > targetR && curR > 0.01) { const pull = targetR / curR; p.pos.x *= 0.82 + 0.18 * pull; p.pos.z *= 0.82 + 0.18 * pull; }
         }
       }
-      const radial = Math.hypot(p.pos.x, p.pos.z);
-      const worldRadiusLimit = this.maxVisualRadius / this.visualScale;
-      if (radial > worldRadiusLimit) { const k = worldRadiusLimit / radial; p.pos.x *= k; p.pos.z *= k; p.vel.x *= 0.35; p.vel.z *= 0.35; }
       p.sp.position.copy(p.pos); p.mat.rotation += p.rotSpeed * step;
-      const fadeIn = Math.min(1, t * 5.0), fadeOut = Math.pow(1 - t, 1.4);
-      if (p.role === "denseGroundSilver" || p.role === "denseGroundDark") {
-        p.sp.scale.setScalar(p.size * (0.55 + Math.pow(t, 0.6) * 1.45));
-        const fl = t < 0.65 ? 1.0 : Math.pow(1 - (t - 0.65) / 0.35, 1.6);
-        if (p.role === "denseGroundSilver") { const g = 0.44 + (1 - t) * 0.14; p.mat.color.setRGB(g * 1.05, g * 1.02, g * 1.06); p.mat.opacity = fadeIn * fl * globalSmokeEndFade * 0.88; }
-        else { const d = 0.11 + (1 - t) * 0.07; p.mat.color.setRGB(d, d, d * 1.04); p.mat.opacity = fadeIn * fl * globalSmokeEndFade * 0.92; }
+      const fadeIn = Math.min(1, t * 4.2), fadeOut = Math.pow(1 - t, 1.55);
+      if (p.role === "denseGroundSilver") {
+        p.sp.scale.setScalar(p.size * (0.78 + Math.pow(t, 0.55) * 1.34));
+        const fl = t < 0.65 ? 1.0 : Math.pow(1 - (t - 0.65) / 0.35, 1.8);
+        p.mat.color.setRGB(0.34, 0.34, 0.36);
+        p.mat.opacity = fadeIn * fl * globalSmokeEndFade * 0.74;
+      } else if (p.role === "denseGroundDark") {
+        p.sp.scale.setScalar(p.size * (0.78 + Math.pow(t, 0.55) * 1.34));
+        const fl = t < 0.65 ? 1.0 : Math.pow(1 - (t - 0.65) / 0.35, 1.8);
+        p.mat.color.setRGB(0.08, 0.08, 0.10);
+        p.mat.opacity = fadeIn * fl * globalSmokeEndFade * 0.82;
       } else if (p.role === "columnFire") {
-        p.sp.scale.setScalar(p.size * (0.55 + Math.pow(t, 0.55) * 0.9));
-        p.mat.color.setRGB(1.0, Math.max(0.22, 0.76 - t * 0.54), 0.06);
-        p.mat.opacity = fadeIn * fadeOut * (activeTime > 9.5 ? Math.max(0, 1 - (activeTime - 9.5) / 3.8) : 1) * 0.72;
+        p.sp.scale.setScalar(p.size * (0.62 + Math.pow(t, 0.55) * 1.02));
+        p.mat.color.setRGB(1.0, Math.max(0.32, 0.25 + lifeGlow * 0.67), Math.max(0.08, 0.06 + lifeGlow * 0.32));
+        p.mat.opacity = fadeIn * fadeOut * (0.45 + glowFade * 0.54);
       } else if (p.role === "capSpreadFire") {
-        p.sp.scale.setScalar(p.size * (0.55 + Math.pow(t, 0.55) * 1.2));
-        p.mat.color.setRGB(1.0, Math.max(0.18, 0.68 - t * 0.48), 0.06);
-        p.mat.opacity = fadeIn * fadeOut * (activeTime > 10.0 ? Math.max(0, 1 - (activeTime - 10.0) / 4.5) : 1) * 0.62;
+        p.sp.scale.setScalar(p.size * (0.62 + Math.pow(t, 0.55) * 1.32));
+        p.mat.color.setRGB(1.0, Math.max(0.28, 0.22 + lifeGlow * 0.64), Math.max(0.07, 0.05 + lifeGlow * 0.25));
+        p.mat.opacity = fadeIn * fadeOut * (0.38 + glowFade * 0.56);
       } else if (p.role === "smallFireRingSilver") {
-        p.sp.scale.setScalar(p.size * (0.5 + (1 - t * 0.35) * 0.85));
-        const g = 0.45 + (1 - t) * 0.15; p.mat.color.setRGB(g * 1.05, g * 1.02, g * 1.06); p.mat.opacity = fadeIn * fadeOut * globalSmokeEndFade * 0.68;
+        p.sp.scale.setScalar(p.size * (0.72 + (1 - t * 0.22) * 0.84));
+        p.mat.color.setRGB(0.36, 0.35, 0.36);
+        p.mat.opacity = fadeIn * fadeOut * globalSmokeEndFade * 0.72;
       } else if (p.role === "smallFireRingDark") {
-        p.sp.scale.setScalar(p.size * (0.5 + (1 - t * 0.35) * 0.85));
-        const d = 0.12 + (1 - t) * 0.07; p.mat.color.setRGB(d, d, d * 1.04); p.mat.opacity = fadeIn * fadeOut * globalSmokeEndFade * 0.72;
+        p.sp.scale.setScalar(p.size * (0.72 + (1 - t * 0.22) * 0.84));
+        p.mat.color.setRGB(0.09, 0.08, 0.09);
+        p.mat.opacity = fadeIn * fadeOut * globalSmokeEndFade * 0.78;
       } else if (p.role === "spiralDownFire") {
-        p.sp.scale.setScalar(p.size * (0.55 + Math.pow(t, 0.5) * 1.0));
-        p.mat.color.setRGB(1.0, Math.max(0.22, 0.75 - t * 0.52), 0.07);
-        p.mat.opacity = fadeIn * fadeOut * (activeTime > 10.5 ? Math.max(0, 1 - (activeTime - 10.5) / 3.5) : 1) * 0.68;
+        p.sp.scale.setScalar(p.size * (0.62 + Math.pow(t, 0.5) * 1.12));
+        p.mat.color.setRGB(1.0, Math.max(0.3, 0.24 + lifeGlow * 0.65), Math.max(0.07, 0.06 + lifeGlow * 0.26));
+        p.mat.opacity = fadeIn * fadeOut * (0.4 + glowFade * 0.55);
       } else if (p.role === "spiralDownSilver") {
-        p.sp.scale.setScalar(p.size * (0.58 + Math.pow(t, 0.5) * 1.2));
-        const s = 0.58 + (1 - t) * 0.16; p.mat.color.setRGB(s, s * 1.02, s * 1.06); p.mat.opacity = fadeIn * fadeOut * globalSmokeEndFade * 0.56;
+        p.sp.scale.setScalar(p.size * (0.72 + Math.pow(t, 0.5) * 1.2));
+        p.mat.color.setRGB(0.33, 0.33, 0.35);
+        p.mat.opacity = fadeIn * fadeOut * globalSmokeEndFade * 0.7;
       } else if (p.role === "spiralDownBlack") {
-        p.sp.scale.setScalar(p.size * (0.58 + Math.pow(t, 0.5) * 1.25));
-        const b = 0.11 + (1 - t) * 0.07; p.mat.color.setRGB(b, b, b * 1.05); p.mat.opacity = fadeIn * fadeOut * globalSmokeEndFade * 0.62;
+        p.sp.scale.setScalar(p.size * (0.72 + Math.pow(t, 0.5) * 1.24));
+        p.mat.color.setRGB(0.08, 0.08, 0.09);
+        p.mat.opacity = fadeIn * fadeOut * globalSmokeEndFade * 0.76;
       } else if (p.role === "capSilver") {
-        p.sp.scale.setScalar(p.size * (0.55 + Math.pow(t, 0.5) * 1.2));
-        const s = 0.58 + (1 - t) * 0.16; p.mat.color.setRGB(s, s * 1.02, s * 1.06); p.mat.opacity = fadeIn * fadeOut * globalSmokeEndFade * 0.58;
+        p.sp.scale.setScalar(p.size * (0.72 + Math.pow(t, 0.5) * 1.2));
+        p.mat.color.setRGB(0.35, 0.35, 0.37);
+        p.mat.opacity = fadeIn * fadeOut * globalSmokeEndFade * 0.72;
       } else if (p.role === "capBlack") {
-        p.sp.scale.setScalar(p.size * (0.55 + Math.pow(t, 0.5) * 1.25));
-        const b = 0.10 + (1 - t) * 0.06; p.mat.color.setRGB(b, b, b * 1.05); p.mat.opacity = fadeIn * fadeOut * globalSmokeEndFade * 0.64;
+        p.sp.scale.setScalar(p.size * (0.72 + Math.pow(t, 0.5) * 1.24));
+        p.mat.color.setRGB(0.08, 0.08, 0.09);
+        p.mat.opacity = fadeIn * fadeOut * globalSmokeEndFade * 0.78;
       }
     }
     if (this.simTime > 26) this.running = false;
   }
-  dispose() {
-    if (this.rootGroup && this.rootGroup.parent) this.rootGroup.parent.remove(this.rootGroup);
-    if (this.fireLight && this.fireLight.parent) this.fireLight.parent.remove(this.fireLight);
-    if (this._lightEl && this._lightEl.parentNode) this._lightEl.parentNode.removeChild(this._lightEl);
-    if (this.rootGroup) this.rootGroup.traverse(o => {
-      if (o.geometry) o.geometry.dispose();
-      if (o.material) { if (Array.isArray(o.material)) o.material.forEach(m => m.dispose()); else o.material.dispose(); }
-    });
-    if (this.cloudTex) this.cloudTex.dispose();
-  }
 }
 
-    // ===== نظام صوت موحّد وإصلاح تشغيل الأصوات على الهاتف =====
-    // ملفات الصوت الموجودة فعلياً داخل مجلد sounds في مشروعك.
-    // تمت إزالة أي أسماء لملفات غير موجودة حتى لا تتعطل الأصوات على الهاتف.
+
+
     const soundFiles = {
         menuBgm: 'sounds/menu_bgm.mp3',
         preGameBgm: 'sounds/menu_bgm.mp3',
@@ -5861,7 +6077,6 @@ class NuclearDetonationEffect {
     let selectedNuclearSilo = null;
     let nuclearTargetMode = false;
     let nuclearTargetMarker = null;
-    let nuclearMissilesInFlight = [];
     let cashDepots = []; // player/enemy cash depots with collectible $10 crates
     let artilleryShells = [];
     let artilleryFxParticles = [];
@@ -6147,24 +6362,24 @@ class NuclearDetonationEffect {
 
         camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 1500);
         nuclearDetonationEffect = new NuclearDetonationEffect({
-            scene,
-            camera,
-            maxParticles: 860,
-            onFlashStart: () => triggerCameraShake(0.105),
-            onPlumeStart: (origin, owner) => applyNuclearBlastDamage(origin, owner)
+            scene, camera, maxParticles: 90,
+            padPosition: new THREE.Vector3(0, -10000, 0), hideLaunchPad: true,
+            onFlashStart: () => triggerCameraShake(0.105)
         });
         updateCameraPosition();
 
         // استعادة جودة العرض الأصلية: تنعيم الحواف ودقة ثابتة دون خفض تلقائي للصورة.
         renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
         renderer.setSize(window.innerWidth, window.innerHeight);
-        renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.25));
+        const lowEndMobile = (window.matchMedia && window.matchMedia('(max-width: 800px)').matches) ||
+            ((navigator.hardwareConcurrency || 8) <= 4);
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, lowEndMobile ? 0.9 : 1.25));
         // عرض نهاري واضح قريب من المرجع: ألوان طبيعية وتفاصيل غير معتمة.
         renderer.outputColorSpace = THREE.SRGBColorSpace;
         renderer.toneMapping = THREE.ACESFilmicToneMapping;
         renderer.toneMappingExposure = 1.22;
         // ظلال حقيقية ناعمة للمباني والمركبات على الأرض.
-        renderer.shadowMap.enabled = true;
+        renderer.shadowMap.enabled = !lowEndMobile;
         renderer.shadowMap.type = THREE.PCFSoftShadowMap;
         container.appendChild(renderer.domElement);
         setupLighting();
@@ -10441,7 +10656,7 @@ function startGame(){openBattleSetup();}
     function closeConstructionBar() {
         buildPanelOpen = false;
         factoryBuildArmed = false;
-        if(nuclearBuildGhost&&nuclearBuildGhost.mesh)scene.remove(nuclearBuildGhost.mesh);
+        if(nuclearBuildGhost)disposeNuclearSiloVisual(nuclearBuildGhost);
         nuclearBuildGhost=null;nuclearBuildMode=false;nuclearBuildPoint=null;
         const bar = document.getElementById('construction-bar');
         if (bar) bar.classList.remove('open','factory-mode','factory-selected','barracks-selected','base-mode','unit-selected');
@@ -10492,7 +10707,7 @@ function startGame(){openBattleSetup();}
     }
 
     function hideFactoryPlacement() {
-        if(nuclearBuildGhost&&nuclearBuildGhost.mesh)scene.remove(nuclearBuildGhost.mesh);
+        if(nuclearBuildGhost)disposeNuclearSiloVisual(nuclearBuildGhost);
         nuclearBuildGhost=null;nuclearBuildMode=false;nuclearBuildPoint=null;
         factoryBuildArmed=false; factoryPlacementMode=false; factoryPlacementPoint=null;
         barracksBuildArmed=false; barracksPlacementMode=false; barracksPlacementPoint=null;
@@ -10760,82 +10975,73 @@ function startGame(){openBattleSetup();}
 
     // ===== STRATEGIC NUCLEAR SILO: dozer construction, 2.5-minute cooldown and target launch =====
     function createNuclearSilo(x,z,ghost=false,owner='player'){
-        const root=new THREE.Group(); root.name='strategicNuclearSilo';
-        const mat=(c,m=.45,r=.62)=>new THREE.MeshStandardMaterial({color:c,metalness:m,roughness:r});
-        const concrete=mat(0x667052,.18,.88), steel=mat(0x46523a,.72,.42), dark=mat(0x252d20,.62,.52);
-        const light=mat(0x89936b,.58,.38), warning=mat(0xb49a43,.32,.52);
-        const add=(geo,m,x,y,z,parent=root)=>{const o=new THREE.Mesh(geo,m);o.position.set(x,y,z);o.castShadow=true;o.receiveShadow=true;parent.add(o);return o;};
-        add(new THREE.BoxGeometry(30,.65,28),concrete,0,.32,0);
-        add(new THREE.BoxGeometry(27,.22,25),dark,0,.76,0);
-        // Four launch pylons with blinking red warning beacons.
-        const redBeacons=[];
-        for(const [x0,z0] of [[-9,-8],[9,-8],[-9,8],[9,8]]){
-            add(new THREE.BoxGeometry(1.15,30,1.15),steel,x0,15.7,z0);
-            add(new THREE.BoxGeometry(2.2,.55,2.2),warning,x0,1.2,z0);
-            add(new THREE.BoxGeometry(1.3,.5,1.3),light,x0,29.7,z0);
-            const beaconMat=new THREE.MeshStandardMaterial({color:0x7f0000,emissive:0xff0808,emissiveIntensity:.15,roughness:.25});
-            const beacon=add(new THREE.SphereGeometry(.62,12,10),beaconMat,x0,30.55,z0);
-            const beaconLight=new THREE.PointLight(0xff1717,0,15,2);beaconLight.position.set(x0,30.7,z0);root.add(beaconLight);
-            redBeacons.push({mesh:beacon,light:beaconLight,phase:Math.random()*Math.PI*2});
-        }
-        // Tall cylindrical launch cradle and reinforced lower collar.
-        add(new THREE.CylinderGeometry(5.1,6.0,3.4,32),steel,0,2.6,0);
-        add(new THREE.CylinderGeometry(3.9,4.2,4.5,28),dark,0,5.9,0);
-        add(new THREE.TorusGeometry(5.0,.34,10,36),warning,0,4.2,0).rotation.x=Math.PI/2;
-        // Reinforced polished launch deck: concentric locking rails, radial braces and anchor bolts.
-        const deckRing=add(new THREE.TorusGeometry(7.2,.22,10,48),light,0,1.18,0);deckRing.rotation.x=Math.PI/2;
-        const innerDeckRing=add(new THREE.TorusGeometry(5.8,.16,8,48),steel,0,1.24,0);innerDeckRing.rotation.x=Math.PI/2;
-        for(let k=0;k<8;k++){
-            const a=k*Math.PI/4, x=Math.cos(a)*8.1, z=Math.sin(a)*8.1;
-            const brace=add(new THREE.BoxGeometry(3.8,.38,.58),steel,Math.cos(a)*6.1,1.38,Math.sin(a)*6.1);brace.rotation.y=-a;
-            add(new THREE.CylinderGeometry(.22,.22,.22,12),warning,x,1.42,z);
-        }
-        // Missile standing upright on its launch platform.
-        const rocket=createModernScudMissile('nuclear'); rocket.name='nuclearSiloRocket'; rocket.scale.setScalar(1.72); rocket.position.set(0,24,0); root.add(rocket);
-        // Service gantry on the right side.
-        add(new THREE.BoxGeometry(5.5,1.1,1.0),steel,7.2,25.5,0);
-        add(new THREE.BoxGeometry(1.0,26,1.0),steel,9.4,13.6,0);
-        add(new THREE.BoxGeometry(1.0,26,1.0),steel,13.2,13.6,0);
-        add(new THREE.BoxGeometry(4.8,1.0,1.0),steel,11.3,26.2,0);
-        // Visible ladder rungs fixed to the service gantry.
-        for(let y=2.2;y<25.5;y+=1.55) add(new THREE.CylinderGeometry(.10,.10,3.4,8),light,11.3,y,.72).rotation.z=Math.PI/2;
-        for(let y=3;y<25;y+=4.2) add(new THREE.BoxGeometry(5.0,.16,.18),warning,11.3,y,.58);
-        // Team flag planted at ground level beside the launch vehicle; the cloth is attached to its pole.
-        const flagPoleX=-12.0, flagPoleZ=2.0;
-        add(new THREE.CylinderGeometry(.13,.18,8.2,12),dark,flagPoleX,4.25,flagPoleZ);
-        add(new THREE.SphereGeometry(.24,10,8),warning,flagPoleX,8.45,flagPoleZ);
+        const root=new THREE.Group();root.name='strategicNuclearSilo';
+        const mat=(color,metalness=.45,roughness=.62)=>new THREE.MeshStandardMaterial({color,metalness,roughness});
+        const dark=mat(0x202a30,.72,.46),steel=mat(0x8c9aa5,.86,.3),gold=mat(0xd2a84c,.58,.4);
+        const add=(geo,material,px,py,pz)=>{const mesh=new THREE.Mesh(geo,material);mesh.position.set(px,py,pz);mesh.castShadow=true;mesh.receiveShadow=true;root.add(mesh);return mesh;};
+
+        // Team flag and nuclear insignia remain part of the structure identity.
+        const flagPoleX=-12,flagPoleZ=2;
+        add(new THREE.CylinderGeometry(.13,.18,8.2,12),dark,flagPoleX,4.25,flagPoleZ).name='nuclearFlagPole';
+        add(new THREE.SphereGeometry(.24,10,8),gold,flagPoleX,8.45,flagPoleZ).name='nuclearFlagPoleTop';
         const flagTex=createFlagTexture(owner==='enemy'?enemyFlagType:playerFlagType);
         const flagMat=new THREE.MeshBasicMaterial({map:flagTex,color:0xffffff,side:THREE.DoubleSide,transparent:true,depthWrite:false});
         const flagGeo=new THREE.PlaneGeometry(4.8,2.55,12,6);
-        const flag=new THREE.Mesh(flagGeo,flagMat);
-        flag.name='nuclearTeamFlag'; flag.position.set(flagPoleX+2.25,7.05,flagPoleZ); flag.rotation.y=0;
+        const flag=new THREE.Mesh(flagGeo,flagMat);flag.name='nuclearTeamFlag';
+        flag.position.set(flagPoleX+2.25,7.05,flagPoleZ);
         flag.userData.basePositions=Array.from(flagGeo.attributes.position.array);
         flag.userData.teamFlag=true;flag.userData.team=owner;root.add(flag);
         activeFlagMeshes.push({mesh:flag,baseHeight:7.05,type:owner==='enemy'?enemyFlagType:playerFlagType,nuclearFlag:true,owner});
-        // Nuclear insignia plate.
-        const sign=add(new THREE.BoxGeometry(4.2,3.6,.28),dark,0,17.2,14.15);
-        const signCanvas=document.createElement('canvas'); signCanvas.width=256;signCanvas.height=256;
-        const ctx=signCanvas.getContext('2d');ctx.fillStyle='#18231a';ctx.fillRect(0,0,256,256);
-        ctx.fillStyle='#a3e635';ctx.font='bold 170px Arial';ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillText('☢',128,135);
+
+        const sign=add(new THREE.BoxGeometry(4.2,3.6,.28),dark,0,5.4,11.2);sign.name='nuclearInsigniaPlate';
+        const signCanvas=document.createElement('canvas');signCanvas.width=256;signCanvas.height=256;
+        const signCtx=signCanvas.getContext('2d');signCtx.fillStyle='#18232a';signCtx.fillRect(0,0,256,256);
+        signCtx.fillStyle='#a3e635';signCtx.font='bold 170px Arial';signCtx.textAlign='center';signCtx.textBaseline='middle';signCtx.fillText('☢',128,135);
         const signTex=new THREE.CanvasTexture(signCanvas);
         const emblem=new THREE.Mesh(new THREE.PlaneGeometry(3.7,3.1),new THREE.MeshBasicMaterial({map:signTex,transparent:true}));
-        emblem.position.set(0,0,0.17);sign.add(emblem);
-        root.position.set(x,getTerrainHeight(x,z),z); root.scale.setScalar(.62);
-        if(ghost){root.traverse(o=>{if(o.material){o.material=o.material.clone();o.material.transparent=true;o.material.opacity=.34;o.material.depthWrite=false;}});}
+        emblem.position.set(0,0,.17);sign.add(emblem);
+
+        root.position.set(x,getTerrainHeight(x,z),z);root.scale.setScalar(.62);
+        if(ghost)root.traverse(o=>{if(o.material){o.material=o.material.clone();o.material.transparent=true;o.material.opacity=.34;o.material.depthWrite=false;}});
         scene.add(root);
-        let hpLabel=null,hpFill=null;
-        if(!ghost){
-            hpLabel=document.createElement('div');hpLabel.className='tank-hp-label '+(owner==='enemy'?'hp-enemy':'hp-player');
-            hpFill=document.createElement('div');hpFill.className='tank-hp-fill';hpLabel.appendChild(hpFill);
-            const host=document.getElementById('hp-labels-container');if(host)host.appendChild(hpLabel);hpLabel.style.display='none';
+
+        // Health UI exists from construction onward and stays hidden until selected or damaged.
+        const hpLabel=document.createElement('div');hpLabel.className='tank-hp-label '+(owner==='enemy'?'hp-enemy':'hp-player');
+        const hpFill=document.createElement('div');hpFill.className='tank-hp-fill';hpLabel.appendChild(hpFill);
+        const hpHost=document.getElementById('hp-labels-container');if(hpHost)hpHost.appendChild(hpLabel);hpLabel.style.display='none';
+
+        const silo={mesh:root,done:!ghost,ghost,isNuclearSilo:true,owner,team:owner,hp:5200,maxHp:5200,hpLabel,hpFill,hpRevealUntil:0,collisionRadius:20,visionRadius:100,launchReadyAt:0,lastAlarmAt:0,lastReadySmokeAt:0,rocketLoaded:!ghost,redBeacons:[],isDestroyed:false,buildCost:2500,launchEffect:null};
+        const padY=getTerrainHeight(x,z),hitSet=new Set();
+        silo.launchEffect=new NuclearDetonationEffect({
+            scene,camera,padPosition:new THREE.Vector3(x,padY,z),origin:new THREE.Vector3(x,padY,z),
+            // Keep only lightweight launch/missile exhaust particles here.
+            maxParticles:(window.matchMedia && window.matchMedia('(max-width: 800px)').matches ? 28 : 72),
+            missileScale:2.15,owner
+        });
+        // The new retractable silver launch platform is the only launch structure model.
+        scene.remove(silo.launchEffect.launchPad);root.add(silo.launchEffect.launchPad);
+        silo.launchEffect.launchPad.position.set(0,0,0);silo.launchEffect.launchPad.scale.setScalar(3.0);
+        if(ghost){
+            silo.launchEffect.launchPad.traverse(o=>{if(o.material){o.material=o.material.clone();o.material.transparent=true;o.material.opacity=.34;o.material.depthWrite=false;}});
+        }else{
+            silo.launchEffect.parkedMissile.visible=true;
+            silo.launchEffect.parkedMissile.position.set(x,padY-8.4,z);
         }
-        return {mesh:root,done:!ghost,ghost,isNuclearSilo:true,owner,team:owner,hp:5200,maxHp:5200,hpLabel,hpFill,hpRevealUntil:0,collisionRadius:20,visionRadius:100,launchReadyAt:0,lastAlarmAt:0,lastReadySmokeAt:0,rocketLoaded:true,redBeacons,isDestroyed:false,buildCost:2500};
+        return silo;
+    }
+
+    function disposeNuclearSiloVisual(silo){
+        if(!silo)return;
+        if(silo.launchEffect){try{silo.launchEffect.dispose();}catch(e){}silo.launchEffect=null;}
+        if(silo.mesh&&silo.mesh.parent)silo.mesh.parent.remove(silo.mesh);
+        if(silo.hpLabel&&silo.hpLabel.parentNode)silo.hpLabel.parentNode.removeChild(silo.hpLabel);
     }
 
     function destroyNuclearSilo(silo,fromTeam='player'){
         if(!silo||silo.isDestroyed)return;
         silo.isDestroyed=true;silo.hp=0;
         if(silo.hpLabel)silo.hpLabel.style.display='none';
+        if(silo.launchEffect){try{silo.launchEffect.dispose();}catch(e){}silo.launchEffect=null;}
         if(silo.mesh){const pos=silo.mesh.position.clone();createModernImpactFlash(pos,fromTeam,{heavy:true});
             for(let i=0;i<12;i++)addSmokeParticle(pos.clone().add(new THREE.Vector3((Math.random()-.5)*5,3+Math.random()*7,(Math.random()-.5)*5)),0x303333,.8+Math.random()*.7);
             silo.mesh.visible=false;}
@@ -10856,9 +11062,9 @@ function startGame(){openBattleSetup();}
         const builder=selectedTank&&getUnitKind(selectedTank)==='builder'&&!selectedTank.isDestroyed?selectedTank:null;
         if(!builder){showFloatingMsg('Select the construction dozer first');return;}
         if(activeNuclearConstructions.some(c=>c.builder===builder)||isBuilderFactoryBusy(builder)||activeArtilleryConstructions.some(c=>c.builder===builder)||getBuilderBarracksConstruction(builder)){showFloatingMsg('This dozer is already building');return;}
-        if(playerMoney<2000){showFloatingMsg('Insufficient funds — nuclear silo costs $2500');return;}
+        if(playerMoney<2500){showFloatingMsg('Insufficient funds — nuclear silo costs $2500');return;}
         hideFactoryPlacement();nuclearBuildMode=true;nuclearBuildPoint=null;
-        if(nuclearBuildGhost?.mesh)scene.remove(nuclearBuildGhost.mesh);
+        if(nuclearBuildGhost)disposeNuclearSiloVisual(nuclearBuildGhost);
         nuclearBuildGhost=createNuclearSilo(builder.mesh.position.x,builder.mesh.position.z,true,'player');
         showFloatingMsg('Choose a flat location for the nuclear launch silo');
     }
@@ -10876,9 +11082,9 @@ function startGame(){openBattleSetup();}
     }
 
     function startNuclearSiloConstruction(builder,point){
-        if(!builder||builder.isDestroyed||playerMoney<2000)return;
-        playerMoney-=2000;totalMoneySpent+=2500;updateEconomyUI();
-        if(nuclearBuildGhost?.mesh)scene.remove(nuclearBuildGhost.mesh);
+        if(!builder||builder.isDestroyed||playerMoney<2500)return;
+        playerMoney-=2500;totalMoneySpent+=2500;updateEconomyUI();
+        if(nuclearBuildGhost)disposeNuclearSiloVisual(nuclearBuildGhost);
         nuclearBuildGhost=null;nuclearBuildMode=false;nuclearBuildPoint=null;
         const build=createNuclearSilo(point.x,point.z,true,'player');
         build.mesh.scale.setScalar(.1116);build.mesh.visible=true;
@@ -10902,7 +11108,7 @@ function startGame(){openBattleSetup();}
         updateNuclearPanel();
         showFloatingMsg('☢ Nuclear silo selected');
     }
-    function closeNuclearPanel(){const p=document.getElementById('nuclear-command-panel');if(p)p.style.display='none';if(selectedNuclearSilo&&selectedNuclearSilo.mesh){const r=selectedNuclearSilo.mesh.getObjectByName('nuclearSelectionRing');if(r)r.visible=false;}selectedNuclearSilo=null;nuclearTargetMode=false;if(nuclearTargetMarker&&!(nuclearMissilesInFlight&&nuclearMissilesInFlight.length))nuclearTargetMarker.visible=false;}
+    function closeNuclearPanel(){const p=document.getElementById('nuclear-command-panel');if(p)p.style.display='none';if(selectedNuclearSilo&&selectedNuclearSilo.mesh){const r=selectedNuclearSilo.mesh.getObjectByName('nuclearSelectionRing');if(r)r.visible=false;}selectedNuclearSilo=null;nuclearTargetMode=false;if(nuclearTargetMarker)nuclearTargetMarker.visible=false;}
     function updateNuclearPanel(){
         const silo=selectedNuclearSilo;if(!silo)return;
         const status=document.getElementById('nuclear-status'),count=document.getElementById('nuclear-countdown'),btn=document.getElementById('nuclear-launch-btn');
@@ -10917,61 +11123,43 @@ function startGame(){openBattleSetup();}
         nuclearTargetMode=true;
         if(!nuclearTargetMarker){
             nuclearTargetMarker=new THREE.Group();nuclearTargetMarker.name='nuclearGroundTarget';
-            const mk=(r1,r2,color,opacity)=>{const q=new THREE.Mesh(new THREE.RingGeometry(r1,r2,96),new THREE.MeshBasicMaterial({color,side:THREE.DoubleSide,transparent:true,opacity,depthWrite:false}));q.rotation.x=-Math.PI/2;nuclearTargetMarker.add(q);return q;};
-            mk(54,57,0xb7ff38,.95);mk(34,35.8,0xffe35a,.9);mk(63,65,0xefffce,.62);
-            const c=document.createElement('canvas');c.width=256;c.height=256;const cx=c.getContext('2d');cx.fillStyle='rgba(0,0,0,0)';cx.clearRect(0,0,256,256);cx.fillStyle='#c8ff43';cx.font='bold 190px Arial';cx.textAlign='center';cx.textBaseline='middle';cx.shadowColor='#a3e635';cx.shadowBlur=22;cx.fillText('☢',128,132);
-            const tx=new THREE.CanvasTexture(c);const icon=new THREE.Mesh(new THREE.PlaneGeometry(17,17),new THREE.MeshBasicMaterial({map:tx,transparent:true,depthWrite:false,side:THREE.DoubleSide}));icon.rotation.x=-Math.PI/2;icon.position.y=.12;nuclearTargetMarker.add(icon);
+            const markerMat=(color,opacity=1)=>new THREE.MeshBasicMaterial({color,side:THREE.DoubleSide,transparent:opacity<1,opacity,depthWrite:false,depthTest:false});
+            const mk=(r1,r2,color,opacity)=>{const q=new THREE.Mesh(new THREE.RingGeometry(r1,r2,128),markerMat(color,opacity));q.rotation.x=-Math.PI/2;q.renderOrder=999;nuclearTargetMarker.add(q);return q;};
+            const outer=mk(22.0,22.8,0xff3b30,.98);outer.name='nuclearTargetOuterRing';
+            const inner=mk(15.0,15.55,0x42f5ff,1);inner.name='nuclearTargetInnerRing';
+            const centerDisc=new THREE.Mesh(new THREE.CircleGeometry(4.2,48),markerMat(0x14232a,.78));centerDisc.rotation.x=-Math.PI/2;centerDisc.position.y=.22;centerDisc.renderOrder=1000;nuclearTargetMarker.add(centerDisc);
+            const crossMat=markerMat(0xfff2b3,.98);
+            for(let a=0;a<4;a++){const bar=new THREE.Mesh(new THREE.BoxGeometry(7.5,.16,.62),crossMat);bar.rotation.y=a*Math.PI/2;bar.position.set(Math.cos(a*Math.PI/2)*18.2,.32,Math.sin(a*Math.PI/2)*18.2);bar.renderOrder=1001;nuclearTargetMarker.add(bar);}
+            const beacon=new THREE.Mesh(new THREE.CylinderGeometry(.22,.42,8.5,16),new THREE.MeshBasicMaterial({color:0xff3b30,transparent:true,opacity:.78,depthWrite:false,depthTest:false}));beacon.position.y=4.55;beacon.renderOrder=1002;nuclearTargetMarker.add(beacon);
+            const iconCanvas=document.createElement('canvas');iconCanvas.width=iconCanvas.height=256;const ictx=iconCanvas.getContext('2d');
+            ictx.clearRect(0,0,256,256);ictx.fillStyle='#fff2a6';ictx.font='bold 190px Arial';ictx.textAlign='center';ictx.textBaseline='middle';ictx.shadowColor='#ff2d1b';ictx.shadowBlur=26;ictx.fillText('☢',128,132);
+            const iconTex=new THREE.CanvasTexture(iconCanvas);const iconSprite=new THREE.Sprite(new THREE.SpriteMaterial({map:iconTex,transparent:true,depthWrite:false,depthTest:false}));iconSprite.position.y=10.5;iconSprite.scale.set(10,10,1);iconSprite.renderOrder=1003;nuclearTargetMarker.add(iconSprite);
+            nuclearTargetMarker.userData.iconSprite=iconSprite;nuclearTargetMarker.userData.outerRing=outer;nuclearTargetMarker.userData.innerRing=inner;
             scene.add(nuclearTargetMarker);
         }
-        nuclearTargetMarker.visible=true;showFloatingMsg('☢ Touch the battlefield to select the nuclear target');
+        const startPos=selectedNuclearSilo.mesh.position;
+        nuclearTargetMarker.position.set(startPos.x,getTerrainHeight(startPos.x,startPos.z)+.45,startPos.z);
+        nuclearTargetMarker.visible=true;showFloatingMsg('☢ المؤشر النووي ظاهر — المس ساحة المعركة لتحديد نقطة الضربة');
     }
     function updateNuclearTargetFromScreen(clientX,clientY){
         if(!nuclearTargetMode||!nuclearTargetMarker)return;
         mouse.x=clientX/window.innerWidth*2-1;mouse.y=-(clientY/window.innerHeight)*2+1;
         raycaster.setFromCamera(mouse,camera);
         const hits=raycaster.intersectObject(terrainMesh);
-        if(hits.length){const p=hits[0].point;nuclearTargetMarker.position.set(p.x,getTerrainHeight(p.x,p.z)+.22,p.z);}
+        if(hits.length){const p=hits[0].point;nuclearTargetMarker.position.set(p.x,getTerrainHeight(p.x,p.z)+.45,p.z);}
     }
-    function spawnNuclearFire(pos, amount = 2, intense = false) {
-        // نفس خامة وشكل اللهب الموجودين داخل المؤثر النووي الجديد، دون مخاريط النار القديمة.
-        for (let i = 0; i < amount; i++) {
-            const p = pos.clone();
-            p.x += (Math.random() - .5) * (intense ? 5.5 : 2.4);
-            p.z += (Math.random() - .5) * (intense ? 5.5 : 2.4);
-            p.y += (Math.random() - .5) * (intense ? 2.0 : .9);
-            addUnifiedFireParticle(p, intense ? 2.6 + Math.random() * 1.5 : 1.25 + Math.random() * .8,
-                intense ? 34 + Math.random() * 22 : 22 + Math.random() * 16);
-        }
+    function fireNuclearMissile(targetPoint,siloOverride=null){
+        const silo=siloOverride||selectedNuclearSilo;
+        if(!silo||!silo.done||silo.isDestroyed||Date.now()<silo.launchReadyAt||!silo.launchEffect)return;
+        const targetGround=targetPoint.clone();targetGround.y=getTerrainHeight(targetGround.x,targetGround.z);
+        const launched=silo.launchEffect.launchFromPad(targetGround,silo.owner||'player');
+        if(!launched)return;
+        silo.launchReadyAt=Date.now()+150000;silo.lastAlarmAt=0;silo.lastReadySmokeAt=0;silo.rocketLoaded=false;
+        playSound('nuclearLaunch',1.0);playSound('rocket',.9);
+        nuclearTargetMode=false;if(nuclearTargetMarker)nuclearTargetMarker.visible=false;
+        updateNuclearPanel();showFloatingMsg('☢ تم فتح المنصة وإطلاق الصاروخ النووي');
     }
 
-    function fireNuclearMissile(targetPoint,siloOverride=null){
-        const silo=siloOverride||selectedNuclearSilo;if(!silo||!silo.done||Date.now()<silo.launchReadyAt)return;
-        const start=silo.mesh.position.clone();start.y+=20;
-        const missile=createModernScudMissile('nuclear');missile.scale.setScalar(1.05);missile.position.copy(start);
-        missile.quaternion.setFromUnitVectors(new THREE.Vector3(0,1,0),new THREE.Vector3(0,1,0));
-        const exhaust=new THREE.Group();exhaust.name='nuclearRocketExhaust';
-        const flameParts=[];
-        [
-            { color:0xff4b0b, x:3.1, y:15.5, opacity:.80 },
-            { color:0xffa12b, x:2.05, y:12.8, opacity:.72 },
-            { color:0xfff0c2, x:1.05, y:9.4, opacity:.62 }
-        ].forEach((cfg)=>{
-            const mat=new THREE.SpriteMaterial({map:nuclearDetonationEffect.cloudTex,color:cfg.color,transparent:true,
-                opacity:cfg.opacity,blending:THREE.AdditiveBlending,depthWrite:false});
-            const sprite=new THREE.Sprite(mat);sprite.scale.set(cfg.x,cfg.y,1);sprite.position.y=-cfg.y*.72;
-            exhaust.add(sprite);flameParts.push(sprite);
-        });
-        exhaust.scale.setScalar(.78);exhaust.userData.flameParts=flameParts;missile.add(exhaust);scene.add(missile);
-        silo.launchReadyAt=Date.now()+150000;silo.lastAlarmAt=0;silo.lastReadySmokeAt=0;silo.rocketLoaded=false;
-        const siloRocket=silo.mesh.getObjectByName('nuclearSiloRocket');if(siloRocket)siloRocket.visible=false;
-        playSound('nuclearLaunch',1.0);playSound('rocket',.9);
-        const targetGround = targetPoint.clone(); targetGround.y = getTerrainHeight(targetGround.x,targetGround.z);
-        // لا يبقى كشف الهدف بعد إطلاق الصاروخ؛ كشف المؤشر مؤقت أثناء التحديد فقط.
-        nuclearMissilesInFlight.push({mesh:missile,target:targetGround,speed:190,phase:'ascent',altitude:start.y+560,offscreenAt:0,trailAt:0,lastUpdate:performance.now(),owner:silo.owner||'player'});
-        nuclearTargetMode=false;
-        if(nuclearTargetMarker) nuclearTargetMarker.visible=false;
-        updateNuclearPanel();showFloatingMsg('☢ الصاروخ يرتفع عمودياً');
-    }
     function applyNuclearBlastDamage(ground,fromTeam='player',radius=null,hitSet=null){
         // The invisible blast front expands from the impact point and damages each object once.
         radius = radius == null ? (nuclearDetonationEffect ? nuclearDetonationEffect.maxVisualRadius : 42) : radius;
@@ -10987,18 +11175,466 @@ function startGame(){openBattleSetup();}
         (nuclearSilos||[]).slice().forEach(b=>{if(!b||b.isDestroyed||!b.mesh||hitSet.has(b))return;if(Math.hypot(b.mesh.position.x-ground.x,b.mesh.position.z-ground.z)<=radius&&hit(b))damageNuclearSilo(b,99999,fromTeam);});
         [playerBaseGroup,enemyBaseGroup].forEach(base=>{if(!base||base.isDestroyed||!base.mesh||hitSet.has(base))return;if(Math.hypot(base.mesh.position.x-ground.x,base.mesh.position.z-ground.z)<=radius&&hit(base))damageCommandBase(base,999999,fromTeam);});
     }
+class NuclearBlastEffect {
+  constructor(options = {}) {
+    if (!options.scene) {
+      throw new Error("NuclearBlastEffect requires { scene } in options.");
+    }
+    this.scene = options.scene;
+    this.origin = options.origin ? options.origin.clone() : new THREE.Vector3(0, 0, 0);
+    this.maxParticles = options.maxParticles || 1024;
+    this.scale = options.scale || 1.42;
+    this.capBaseOffset = options.capBaseOffset || 16.5;
+    this.capRiseAmount = options.capRiseAmount || 16.5;
+    this.burstSpeed = options.burstSpeed || 1.6;
+    this.burstDuration = options.burstDuration || 2.8;
+    this.enableScreenFlash = options.enableScreenFlash !== false;
+    this.running = false;
+    this.simTime = 0;
+    this.spawnAcc = 0;
+    this.spawnCursor = 0;
+    this.blastFlashDone = false;
+    this.denseRingTimer = 0;
+    this.smallFireRingWaveTimer = 0;
+    this.dustTimer = 0;
+    this._topCondensationEmitted = false;
+    this._aboveRingTimer = 0;
+    this._initOverlay();
+    this._initSceneObjects();
+  }
+  _isFireRole(role) {
+    return role === "capFireBody" || role === "capFire" || role === "capSpreadFire" || role === "spiralDownFire";
+  }
+  _isPureSmokeRole(role) {
+    return role === "stemSmoke" || role === "groundDust" || role === "denseGroundSilver" || role === "denseGroundDark" || role === "smallFireRingSilver" || role === "smallFireRingDark";
+  }
+  _getSpeedMultiplier(t) {
+    if (t >= this.burstDuration) return 1.0;
+    const k = Math.max(0, Math.min(1, t / this.burstDuration));
+    return this.burstSpeed * (1 - k * k * (3 - 2 * k)) + k * k * (3 - 2 * k);
+  }
+  _fireMushroomGlow(activeTime) {
+    if (activeTime <= 8.5) return 1.0;
+    return Math.max(0, 1 - (activeTime - 8.5) / 6.0);
+  }
+  _remainingFireParts(activeTime) {
+    if (activeTime <= 10.0) return 1.0;
+    return Math.max(0, 1 - (activeTime - 10.0) / 10.0);
+  }
+  _mushroomFireGlow(activeTime, particleT, emberPocket) {
+    const fireMush = this._fireMushroomGlow(activeTime);
+    const pocketGlow = this._remainingFireParts(activeTime) * (emberPocket || 0.35);
+    const decay = Math.pow(1 - Math.min(1, particleT), 1.0);
+    return Math.max(0, Math.min(1, (fireMush * 0.98 + pocketGlow * 0.75) * decay));
+  }
+  _applyFireTint(r, g, b, amt, fr, fg, fb) {
+    const k = Math.max(0, Math.min(0.95, amt));
+    return [r * (1 - k) + fr * k, g * (1 - k) + fg * k, b * (1 - k) + fb * k];
+  }
+  _applyMushroomCurl(p, capCenterY, t, step) {
+    const rDist = Math.sqrt(p.pos.x * p.pos.x + p.pos.z * p.pos.z);
+    const inv = rDist > 0.001 ? 1 / rDist : 0;
+    const dx = rDist > 0.001 ? p.pos.x * inv : Math.cos(p.spiralPhase);
+    const dz = rDist > 0.001 ? p.pos.z * inv : Math.sin(p.spiralPhase);
+    const hAbove = p.pos.y - capCenterY;
+    const curl = Math.max(0, Math.min(1, (rDist / (8.0 * this.scale)) * 0.58 + t * 0.48));
+    const outPush = (1 - curl * 0.65) * 1.28 * this.scale;
+    const skywardLift = (1.55 - curl * 0.65) * (hAbove < 4.5 * this.scale ? 1.45 : 0.75) * this.scale;
+    const downCurl = Math.pow(curl, 1.38) * 1.95 * this.scale;
+    p.pos.x += (dx * outPush + p.vel.x * 0.30) * step;
+    p.pos.z += (dz * outPush + p.vel.z * 0.30) * step;
+    p.pos.y += (skywardLift - downCurl) * step;
+    const floorY = Math.max(5.0 * this.scale, capCenterY - 2.6 * this.scale);
+    if (p.pos.y < floorY) {
+      p.pos.y += (floorY - p.pos.y) * Math.min(1, step * 4.0);
+      p.pos.x -= dx * 0.70 * this.scale * step;
+      p.pos.z -= dz * 0.70 * this.scale * step;
+    }
+  }
+  _initOverlay() {
+    if (!this.enableScreenFlash) return;
+    this._lightEl = document.createElement("div");
+    this._lightEl.style.cssText = "position:fixed;inset:0;z-index:2;pointer-events:none;opacity:0;background:radial-gradient(circle at 50% 54%, rgba(255,244,205,0.88) 0%, rgba(255,148,36,0.52) 38%, rgba(224,68,8,0.22) 74%, rgba(0,0,0,0) 100%)";
+    document.body.appendChild(this._lightEl);
+  }
+  _createSharpTexture() {
+    const size = 256, canvas = document.createElement("canvas");
+    canvas.width = canvas.height = size;
+    const ctx = canvas.getContext("2d"), img = ctx.createImageData(size, size), data = img.data;
+    const hash = (x, y) => { const s = Math.sin(x * 127.1 + y * 311.7) * 43758.5453123; return s - Math.floor(s); };
+    const noise = (x, y) => {
+      const ix = Math.floor(x), iy = Math.floor(y), fx = x - ix, fy = y - iy;
+      const ux = fx * fx * fx * (fx * (fx * 6 - 15) + 10), uy = fy * fy * fy * (fy * (fy * 6 - 15) + 10);
+      const a = hash(ix, iy), b = hash(ix + 1, iy), c = hash(ix, iy + 1), d = hash(ix + 1, iy + 1);
+      return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
+    };
+    const smoothstep = (e0, e1, x) => {
+      const k = Math.max(0, Math.min(1, (x - e0) / (e1 - e0)));
+      return k * k * (3 - 2 * k);
+    };
+    const fbm = (x, y) => { let v = 0, amp = 0.65, norm = 0; for (let i = 0; i < 4; i++) { v += amp * noise(x, y); norm += amp; x *= 2.25; y *= 2.25; amp *= 0.52; } return v / norm; };
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        const nx = (x / size) * 2 - 1, ny = (y / size) * 2 - 1, r = Math.sqrt(nx * nx + ny * ny);
+        const n1 = fbm((x / size) * 4.2 + 1.4, (y / size) * 4.2 + 3.2);
+        const n2 = fbm((x / size) * 8.2 + 6.1, (y / size) * 8.2 + 2.8);
+        const puff = smoothstep(0.28, 0.82, n1 * 0.60 + n2 * 0.40);
+        const edgeMask = 1 - smoothstep(0.45, 0.94, r);
+        const crispCore = Math.pow(edgeMask, 0.42);
+        const alpha = Math.min(1, Math.max(0, crispCore * (0.35 + puff * 0.85)));
+        const shade = Math.min(255, Math.max(150, Math.floor(175 + puff * 80)));
+        const idx = (y * size + x) * 4;
+        data[idx] = shade; data[idx + 1] = shade; data[idx + 2] = shade; data[idx + 3] = Math.floor(alpha * 255);
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+    const tex = new THREE.CanvasTexture(canvas); tex.needsUpdate = true; return tex;
+  }
+  _initSceneObjects() {
+    this.rootGroup = new THREE.Group();
+    this.rootGroup.position.copy(this.origin);
+    this.scene.add(this.rootGroup);
+    this._glowLight = new THREE.PointLight(0xff7b1c, 0, 150, 1.5);
+    this._glowLight.position.set(0, 10, 0);
+    this.rootGroup.add(this._glowLight);
+    this.cloudTex = this._createSharpTexture();
+    this.blastFlashSprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: this.cloudTex, color: 0xfff2c6, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending }));
+    this.blastFlashSprite.position.set(0, 2.2 * this.scale, 0);
+    this.blastFlashSprite.visible = false;
+    this.blastFlashSprite.renderOrder = 6;
+    this.rootGroup.add(this.blastFlashSprite);
+    this.particleGroup = new THREE.Group();
+    this.rootGroup.add(this.particleGroup);
+    this.particles = [];
+    for (let i = 0; i < this.maxParticles; i++) {
+      const mat = new THREE.SpriteMaterial({ map: this.cloudTex, color: 0xffffff, transparent: true, opacity: 0, depthWrite: false, blending: THREE.NormalBlending });
+      const sp = new THREE.Sprite(mat);
+      sp.visible = false;
+      this.particleGroup.add(sp);
+      this.particles.push({ sp, mat, active: false, age: 0, maxAge: 6, pos: new THREE.Vector3(), vel: new THREE.Vector3(), size: 4, rotSpeed: 0, role: "stemSmoke", spiralSide: 1, spiralPhase: 0, ringAngle: 0, ringExpandSpeed: 0, orbitRadius: 0, orbitSpeed: 0, emberPocket: 0.35, widthWeakness: 0.35 });
+    }
+  }
+  _allocSlot() {
+    for (let off = 0; off < this.maxParticles; off++) {
+      const idx = (this.spawnCursor + off) % this.maxParticles;
+      if (!this.particles[idx].active) { this.spawnCursor = (idx + 1) % this.maxParticles; return this.particles[idx]; }
+    }
+    const fb = this.particles[this.spawnCursor];
+    this.spawnCursor = (this.spawnCursor + 1) % this.maxParticles;
+    return fb;
+  }
+  _spawn(role, pos, vel, size, maxAge, extra) {
+    const p = this._allocSlot(); if (!p) return;
+    const fire = this._isFireRole(role);
+    p.active = true; p.role = role; p.age = 0; p.maxAge = maxAge; p.pos.copy(pos); p.vel.copy(vel); p.size = size;
+    p.rotSpeed = (Math.random() - 0.5) * 0.10;
+    p.spiralSide = (extra && extra.side) || 1;
+    p.spiralPhase = (extra && extra.phase) || 0;
+    p.ringAngle = (extra && extra.ringAngle) || 0;
+    p.ringExpandSpeed = (extra && extra.ringExpandSpeed) || 0;
+    p.orbitRadius = (extra && extra.orbitRadius) || 0;
+    p.orbitSpeed = (extra && extra.orbitSpeed) || 0;
+    p.emberPocket = (extra && extra.emberPocket !== undefined) ? extra.emberPocket : (Math.random() < 0.42 ? 1.0 : 0.25);
+    p.widthWeakness = (extra && extra.widthWeakness !== undefined) ? extra.widthWeakness : 0.35;
+    p.mat.rotation = Math.random() * Math.PI * 2;
+    p.mat.blending = fire ? THREE.AdditiveBlending : THREE.NormalBlending;
+    p.sp.renderOrder = fire ? 3 : 2;
+    p.sp.position.copy(p.pos);
+    p.sp.scale.setScalar(size * 0.72);
+    p.sp.visible = true;
+  }
+  _emitTopCondensationRing() {
+    const count = 60, startRadius = 7.6 * this.scale, ringHeight = (this.capBaseOffset + 14.0) * this.scale, spd = 9.2 * this.scale;
+    for (let i = 0; i < count; i++) {
+      const a = (i / count) * Math.PI * 2;
+      this._spawn("condensationRing", new THREE.Vector3(Math.cos(a) * startRadius, ringHeight, Math.sin(a) * startRadius), new THREE.Vector3(Math.cos(a) * spd, 0.85, Math.sin(a) * spd), 4.8 * this.scale + Math.random() * 0.65, 7.2, { ringAngle: a, ringExpandSpeed: spd });
+    }
+  }
+  _emitAboveMushroomRing(capCenterY, activeTime) {
+    const count = 48, radBase = (12.8 + Math.min(9.5, activeTime * 0.78)) * this.scale, ry = capCenterY + 12.2 * this.scale;
+    for (let i = 0; i < count; i++) {
+      const a = (i / count) * Math.PI * 2 + (Math.random() - 0.5) * 0.06, r = radBase * (0.97 + (Math.random() - 0.5) * 0.06);
+      this._spawn("topWhiteRing", new THREE.Vector3(Math.cos(a) * r, ry + (Math.random() - 0.5) * 0.55 * this.scale, Math.sin(a) * r), new THREE.Vector3(Math.cos(a) * 1.6 * this.scale, 0.45 * this.scale, Math.sin(a) * 1.6 * this.scale), (5.6 + Math.random() * 1.2) * this.scale, 9.4 + Math.random() * 2.2, { ringAngle: a, ringExpandSpeed: (2.35 + Math.random() * 0.55) * this.scale, orbitRadius: r, orbitSpeed: 0.20 });
+    }
+  }
+  _emitGroundDust(activeTime) {
+    const count = 16, spd = (4.4 + Math.min(activeTime * 0.45, 2.6)) * this.scale;
+    for (let i = 0; i < count; i++) {
+      const a = (i / count) * Math.PI * 2 + (Math.random() - 0.5) * 0.25, r = (2.8 + Math.random() * 2.4) * this.scale;
+      this._spawn("groundDust", new THREE.Vector3(Math.cos(a) * r, 0.6 + Math.random() * 0.9, Math.sin(a) * r), new THREE.Vector3(Math.cos(a) * spd, 0.45 + Math.random() * 0.7, Math.sin(a) * spd), (4.2 + Math.random() * 1.4) * this.scale, 4.4 + Math.random() * 1.5);
+    }
+  }
+  _emitDenseRing(activeTime) {
+    const count = 40, speed = (3.95 + Math.min(activeTime * 0.55, 2.25)) * this.scale;
+    for (let i = 0; i < count; i++) {
+      const a = (i / count) * Math.PI * 2 + (Math.random() - 0.5) * 0.11, r = (2.8 + (Math.random() - 0.5) * 0.65) * this.scale, dark = i % 2 === 0;
+      this._spawn(dark ? "denseGroundDark" : "denseGroundSilver", new THREE.Vector3(Math.cos(a) * r, 0.85 + Math.random() * 0.45, Math.sin(a) * r), new THREE.Vector3(Math.cos(a) * speed, 0.14 + Math.random() * 0.08, Math.sin(a) * speed), (5.2 + Math.random() * 1.2) * this.scale, 8.2 + Math.random() * 1.8);
+    }
+  }
+  _emitSmallRing() {
+    const count = 22, rad = 3.1 * this.scale;
+    for (let i = 0; i < count; i++) {
+      const a = (i / count) * Math.PI * 2 + (Math.random() - 0.5) * 0.12, dark = i % 2 === 0;
+      this._spawn(dark ? "smallFireRingDark" : "smallFireRingSilver", new THREE.Vector3(Math.cos(a) * rad, 0.9 + Math.random() * 0.45, Math.sin(a) * rad), new THREE.Vector3(Math.cos(a) * 0.55 * this.scale, (2.0 + Math.random() * 0.38) * this.scale, Math.sin(a) * 0.55 * this.scale), (4.3 + Math.random() * 0.9) * this.scale, 6.2 + Math.random() * 1.4);
+    }
+  }
+  _widthWeakness(r) {
+    const maxR = 6.4 * this.scale, minR = 2.4 * this.scale;
+    const wNorm = Math.max(0, Math.min(1, (r - minR) / Math.max(0.01, maxR - minR)));
+    return wNorm * wNorm;
+  }
+  trigger(newOrigin = null) {
+    if (newOrigin) { this.origin.copy(newOrigin); this.rootGroup.position.copy(this.origin); }
+    this.reset();
+    this.running = true;
+    this.denseRingTimer = 0.85;
+    this.smallFireRingWaveTimer = 0.75;
+    this.dustTimer = 0.65;
+    this._aboveRingTimer = 0.95;
+    this._emitDenseRing(0);
+    this._emitSmallRing();
+    this._emitGroundDust(0);
+    this._emitAboveMushroomRing((this.capBaseOffset - 0.3) * this.scale, 0);
+  }
+  reset() {
+    this.running = false;
+    this.simTime = 0; this.spawnAcc = 0; this.spawnCursor = 0;
+    this.denseRingTimer = 0; this.smallFireRingWaveTimer = 0; this.dustTimer = 0;
+    this.blastFlashDone = false; this._topCondensationEmitted = false; this._aboveRingTimer = 0;
+    this.blastFlashSprite.visible = false; this.blastFlashSprite.material.opacity = 0;
+    if (this._glowLight) this._glowLight.intensity = 0;
+    if (this._lightEl) this._lightEl.style.opacity = "0";
+    for (let i = 0; i < this.particles.length; i++) { this.particles[i].active = false; this.particles[i].sp.visible = false; }
+  }
+  dispose() {
+    this.reset();
+    if (this._lightEl && this._lightEl.parentNode) this._lightEl.parentNode.removeChild(this._lightEl);
+    this.blastFlashSprite.material.dispose();
+    for (let i = 0; i < this.particles.length; i++) this.particles[i].mat.dispose();
+    if (this.cloudTex) this.cloudTex.dispose();
+    if (this.rootGroup && this.rootGroup.parent) this.rootGroup.parent.remove(this.rootGroup);
+  }
+  update(dt) {
+    if (!this.running || dt <= 0) return;
+    const rawStep = Math.min(dt, 0.05);
+    const step = Math.min(rawStep * this._getSpeedMultiplier(this.simTime), 0.085);
+    this.simTime += step; this.spawnAcc += step; this.denseRingTimer += step; this.smallFireRingWaveTimer += step; this.dustTimer += step; this._aboveRingTimer += step;
+    if (!this._topCondensationEmitted && this.simTime >= 0.22) { this._topCondensationEmitted = true; this._emitTopCondensationRing(); }
+    if (!this.blastFlashDone && this.simTime <= 0.95) {
+      const fp = this.simTime / 0.95; this.blastFlashSprite.visible = true;
+      this.blastFlashSprite.scale.setScalar((6.5 + Math.pow(fp, 0.65) * 11.5) * this.scale);
+      this.blastFlashSprite.material.opacity = Math.min(1, fp * 6.5) * Math.pow(1 - fp, 1.85) * 0.95;
+      if (this.simTime >= 0.95) { this.blastFlashDone = true; this.blastFlashSprite.visible = false; this.blastFlashSprite.material.opacity = 0; }
+    }
+    if (this._lightEl) {
+      let lightAlpha = 0;
+      if (this.simTime >= 0.0 && this.simTime <= 4.5) {
+        const lp = this.simTime / 4.5;
+        lightAlpha = Math.min(1, lp * 5.5) * Math.pow(1 - lp, 1.85) * 0.82;
+      }
+      this._lightEl.style.opacity = lightAlpha.toFixed(3);
+    }
+    if (this.simTime < 0.05) return;
+    const activeTime = this.simTime - 0.05;
+    const globalSmokeEndFade = Math.max(0, 1 - Math.max(0, (activeTime - 22.0) / 13.0));
+    const fireMushroomGlow = this._fireMushroomGlow(activeTime);
+    const firePartsFade = this._remainingFireParts(activeTime);
+    const riseProg = Math.min(1, activeTime / 5.5), capCenterY = (this.capBaseOffset + riseProg * this.capRiseAmount) * this.scale;
+    if (this._glowLight) {
+      this._glowLight.position.set(0, capCenterY, 0);
+      this._glowLight.intensity = Math.max(fireMushroomGlow * 12.5, firePartsFade * 4.5);
+    }
+    if (activeTime < 12.0 && this.denseRingTimer > 0.85) { this.denseRingTimer = 0; this._emitDenseRing(activeTime); }
+    if (activeTime < 12.0 && this.smallFireRingWaveTimer > 0.75) { this.smallFireRingWaveTimer = 0; this._emitSmallRing(); }
+    if (activeTime < 7.5 && this.dustTimer > 0.65) { this.dustTimer = 0; this._emitGroundDust(activeTime); }
+    if (activeTime < 19.0 && this._aboveRingTimer > 0.95) { this._aboveRingTimer = 0; this._emitAboveMushroomRing(capCenterY, activeTime); }
+    if (this.spawnAcc > 0.038) {
+      this.spawnAcc = 0;
+      if (activeTime < 24.0 && globalSmokeEndFade > 0.01) {
+        const sa = Math.random() * Math.PI * 2, sr = Math.sqrt(Math.random()) * 3.2 * this.scale, wWeak = this._widthWeakness(sr);
+        if (Math.random() > wWeak * 0.62) {
+          const sy = 0.6 + Math.random() * 5.5 * this.scale;
+          this._spawn("stemSmoke", new THREE.Vector3(Math.cos(sa) * sr, sy, Math.sin(sa) * sr), new THREE.Vector3(Math.cos(sa) * 0.22 * this.scale, (6.6 + Math.random() * 1.6) * this.scale, Math.sin(sa) * 0.22 * this.scale), (4.4 + Math.random() * 0.95) * this.scale, 4.5 + Math.random() * 1.2, { widthWeakness: wWeak, phase: sa });
+        }
+      }
+      if (activeTime > 0.1 && activeTime < 22.0 && globalSmokeEndFade > 0.01) {
+        const side = Math.random() < 0.5 ? 1 : -1, isFire = Math.random() < (0.55 * firePartsFade);
+        const pocket = Math.random() < 0.45 ? 1.0 : 0.25;
+        this._spawn(isFire ? "spiralDownFire" : (Math.random() < 0.35 ? "spiralDownSilver" : "spiralDownBlack"), new THREE.Vector3(side * (1.6 + Math.random() * 2.6) * this.scale, capCenterY - 0.4 * this.scale + Math.random() * 3.0 * this.scale, (Math.random() - 0.5) * 2.2 * this.scale), new THREE.Vector3(side * (1.1 + Math.random() * 0.45) * this.scale, -(1.25 + Math.random() * 0.45) * this.scale, (Math.random() - 0.5) * 0.85 * this.scale), ((isFire ? 5.2 : 6.2) + Math.random() * 1.3) * this.scale, 6.4 + Math.random() * 2.0, { side, phase: Math.random() * Math.PI * 2, emberPocket: pocket });
+      }
+      if (activeTime > 0.1 && activeTime < 25.0 && globalSmokeEndFade > 0.01) {
+        const a = Math.random() * Math.PI * 2, rad = Math.sqrt(Math.random()) * 7.8 * this.scale, py = capCenterY + (Math.random() - 0.1) * 3.6 * this.scale, outV = (0.88 + Math.random() * 0.46) * this.scale;
+        const vel = new THREE.Vector3(Math.cos(a) * outV, (1.65 + Math.random() * 0.48) * this.scale, Math.sin(a) * outV), pos = new THREE.Vector3(Math.cos(a) * rad, py, Math.sin(a) * rad);
+        const pocket = Math.random() < 0.45 ? 1.0 : 0.25;
+        if (activeTime < 13.0 && fireMushroomGlow > 0.02) {
+          this._spawn("capFireBody", new THREE.Vector3(Math.cos(a) * rad * 0.72, py + (Math.random() - 0.5) * 1.8 * this.scale, Math.sin(a) * rad * 0.72), vel.clone().multiplyScalar(0.92), (7.8 + Math.random() * 1.5) * this.scale, 5.4 + Math.random() * 1.3, { emberPocket: pocket, phase: a });
+        }
+        this._spawn(Math.random() < 0.32 ? "capSilver" : "capBlack", pos, vel, (8.8 + Math.random() * 1.7) * this.scale, 13.5 + Math.random() * 3.5, { emberPocket: pocket, phase: a });
+        if (activeTime < 18.0 && firePartsFade > 0.01 && Math.random() < (0.72 * firePartsFade)) {
+          const isPocketPart = Math.random() < 0.5;
+          const partPos = isPocketPart
+            ? new THREE.Vector3(Math.cos(a) * rad * 0.80, py + (Math.random() - 0.5) * 1.9 * this.scale, Math.sin(a) * rad * 0.80)
+            : pos.clone().add(new THREE.Vector3((Math.random() - 0.5) * 1.5, (Math.random() - 0.5) * 1.1, (Math.random() - 0.5) * 1.5));
+          this._spawn(Math.random() < 0.55 ? "capFire" : "capSpreadFire", partPos, vel.clone().multiplyScalar(isPocketPart ? 0.85 : 1.08), ((isPocketPart ? 6.0 : 6.8) + Math.random() * 1.2) * this.scale, (isPocketPart ? 6.2 : 4.8) + Math.random() * 1.5, { emberPocket: isPocketPart ? 1.0 : 0.55, phase: a });
+        }
+      }
+    }
+    for (let i = 0; i < this.particles.length; i++) {
+      const p = this.particles[i]; if (!p.active) continue;
+      p.age += step; if (p.age >= p.maxAge) { p.active = false; p.sp.visible = false; continue; }
+      const t = p.age / p.maxAge;
+      const lifeGlow = Math.pow(1 - t, 1.15);
+      const mushroomFireGlow = this._mushroomFireGlow(activeTime, t, p.emberPocket);
+      const smokeFireTint = this._isPureSmokeRole(p.role) ? 0 : mushroomFireGlow;
+      if (p.role === "stemSmoke") {
+        const targetCapBaseY = capCenterY + 0.2 * this.scale;
+        const distToCap = Math.max(0, targetCapBaseY - p.pos.y);
+        const enterRatio = Math.max(0, Math.min(1, 1 - distToCap / (14.0 * this.scale)));
+        const spreadIntoCap = enterRatio > 0.65 ? Math.cos(p.spiralPhase) * 1.25 * this.scale * (enterRatio - 0.65) / 0.35 : 0;
+        p.pos.x += (p.vel.x - p.pos.x * 0.32 * enterRatio + spreadIntoCap) * step;
+        p.pos.z += (p.vel.z - p.pos.z * 0.32 * enterRatio + Math.sin(p.spiralPhase) * 0.85 * this.scale * enterRatio) * step;
+        p.pos.y += p.vel.y * (1 - t * 0.18) * step;
+        p.sp.position.copy(p.pos);
+        const wideFactor = 1 - p.widthWeakness * 0.35;
+        p.sp.scale.setScalar(p.size * wideFactor * (0.84 + enterRatio * 0.85 + t * 0.24));
+        p.mat.color.setRGB(0.28, 0.28, 0.30);
+        const widthAlphaScale = 1 - p.widthWeakness * 0.55;
+        p.mat.opacity = Math.min(1, t * 7.5) * Math.pow(1 - t, 1.25) * globalSmokeEndFade * widthAlphaScale * 0.86;
+        p.mat.rotation += p.rotSpeed * step;
+        continue;
+      }
+      if (p.role === "capFireBody") {
+        this._applyMushroomCurl(p, capCenterY, t, step);
+        p.sp.position.copy(p.pos);
+        p.sp.scale.setScalar(p.size * (0.84 + Math.pow(t, 0.55) * 0.78));
+        const innerPulse = 0.84 + 0.16 * Math.sin(p.age * 5.4 + p.spiralPhase);
+        p.mat.color.setRGB(1.0, Math.max(0.46, 0.44 + lifeGlow * 0.54 * innerPulse), Math.max(0.11, 0.11 + lifeGlow * 0.22 * innerPulse));
+        p.mat.opacity = Math.min(1, t * 8.5) * Math.pow(1 - t, 1.05) * fireMushroomGlow * (0.92 + 0.08 * innerPulse);
+        p.mat.rotation += p.rotSpeed * step;
+        continue;
+      }
+      if (p.role === "topWhiteRing") {
+        p.ringAngle += p.orbitSpeed * step;
+        p.orbitRadius += p.ringExpandSpeed * (1 - t * 0.22) * step;
+        p.pos.x = Math.cos(p.ringAngle) * p.orbitRadius;
+        p.pos.z = Math.sin(p.ringAngle) * p.orbitRadius;
+        p.pos.y += (0.55 + (1 - t) * 0.22) * step;
+        p.sp.position.copy(p.pos);
+        p.sp.scale.setScalar(p.size * (0.80 + Math.pow(t, 0.5) * 0.92));
+        const [wr, wg, wb] = this._applyFireTint(0.96, 0.97, 1.0, fireMushroomGlow * 0.22, 1.0, 0.58, 0.24);
+        p.mat.color.setRGB(wr, wg, wb);
+        p.mat.opacity = Math.min(1, t * 6.5) * Math.pow(1 - t, 1.35) * globalSmokeEndFade * 0.84;
+        p.mat.rotation += p.rotSpeed * step;
+        continue;
+      }
+      if (p.role === "condensationRing") {
+        const exp = 1 - t * 0.25;
+        p.pos.x += Math.cos(p.ringAngle) * p.ringExpandSpeed * exp * step;
+        p.pos.z += Math.sin(p.ringAngle) * p.ringExpandSpeed * exp * step;
+        p.pos.y += 0.65 * step;
+        p.sp.position.copy(p.pos);
+        p.sp.scale.setScalar(p.size * (0.80 + Math.pow(t, 0.52) * 0.95));
+        const [cr, cg, cb] = this._applyFireTint(0.92, 0.94, 0.98, fireMushroomGlow * 0.25, 1.0, 0.55, 0.20);
+        p.mat.color.setRGB(cr, cg, cb);
+        p.mat.opacity = Math.min(1, t * 7.5) * Math.pow(1 - t, 1.35) * globalSmokeEndFade * 0.82;
+        p.mat.rotation += p.rotSpeed * step;
+        continue;
+      }
+      if (p.role === "groundDust") {
+        p.vel.x *= 1 - step * 0.55; p.vel.z *= 1 - step * 0.55; p.vel.y -= step * 0.35;
+        p.pos.addScaledVector(p.vel, step); p.pos.y = Math.max(0.45, p.pos.y);
+        p.sp.position.copy(p.pos); p.sp.scale.setScalar(p.size * (0.78 + Math.pow(t, 0.5) * 0.95));
+        p.mat.color.setRGB(0.45, 0.40, 0.34);
+        p.mat.opacity = Math.min(1, t * 7.5) * Math.pow(1 - t, 1.45) * globalSmokeEndFade * 0.48;
+        p.mat.rotation += p.rotSpeed * step;
+        continue;
+      }
+      if (p.role === "denseGroundSilver" || p.role === "denseGroundDark") { p.pos.addScaledVector(p.vel, step); p.pos.y = Math.max(0.8, p.pos.y); }
+      else if (p.role === "smallFireRingSilver" || p.role === "smallFireRingDark") { p.vel.x *= 1 - step * 0.4; p.vel.z *= 1 - step * 0.4; p.pos.addScaledVector(p.vel, step); }
+      else if (p.role === "spiralDownFire" || p.role === "spiralDownSilver" || p.role === "spiralDownBlack") {
+        p.pos.x += (p.vel.x + Math.sin(p.age * 3.4 + p.spiralPhase) * 1.1 * 0.45 * p.spiralSide) * step;
+        p.pos.y += p.vel.y * step;
+        p.pos.z += (p.vel.z + Math.cos(p.age * 3.4 + p.spiralPhase) * 1.0 * p.spiralSide * 0.45) * step;
+        if (p.pos.y < 4.5) p.pos.x += p.spiralSide * step * 1.1;
+        if (p.pos.y < 0.65) p.pos.y = 0.65;
+      } else {
+        this._applyMushroomCurl(p, capCenterY, t, step);
+      }
+      p.sp.position.copy(p.pos); p.mat.rotation += p.rotSpeed * step;
+      const fadeIn = Math.min(1, t * 8.5), fadeOut = Math.pow(1 - t, 1.25);
+      const pocketPulse = 0.78 + 0.22 * Math.sin(p.age * 6.0 + p.spiralPhase);
+      const fireExtinction = Math.pow(1 - t, 1.20) * Math.max(fireMushroomGlow, firePartsFade * (p.emberPocket || 0.35) * pocketPulse);
+      if (p.role === "denseGroundSilver") {
+        p.sp.scale.setScalar(p.size * (0.78 + Math.pow(t, 0.5) * 1.05));
+        const fl = t < 0.65 ? 1.0 : Math.pow(1 - (t - 0.65) / 0.35, 1.55);
+        p.mat.color.setRGB(0.42, 0.42, 0.44);
+        p.mat.opacity = fadeIn * fl * globalSmokeEndFade * 0.54;
+      } else if (p.role === "denseGroundDark") {
+        p.sp.scale.setScalar(p.size * (0.78 + Math.pow(t, 0.5) * 1.05));
+        const fl = t < 0.65 ? 1.0 : Math.pow(1 - (t - 0.65) / 0.35, 1.55);
+        p.mat.color.setRGB(0.12, 0.12, 0.14);
+        p.mat.opacity = fadeIn * fl * globalSmokeEndFade * 0.60;
+      } else if (p.role === "capFire") {
+        p.sp.scale.setScalar(p.size * (0.84 + Math.pow(t, 0.55) * 0.78));
+        p.mat.color.setRGB(1.0, Math.max(0.46, 0.44 + lifeGlow * 0.54), Math.max(0.11, 0.10 + lifeGlow * 0.22));
+        p.mat.opacity = fadeIn * fireExtinction * (0.92 + firePartsFade * 0.08);
+      } else if (p.role === "capSpreadFire") {
+        p.sp.scale.setScalar(p.size * (0.82 + Math.pow(t, 0.55) * 0.82));
+        p.mat.color.setRGB(1.0, Math.max(0.44, 0.40 + lifeGlow * 0.54), Math.max(0.10, 0.09 + lifeGlow * 0.20));
+        p.mat.opacity = fadeIn * fireExtinction * (0.88 + firePartsFade * 0.12);
+      } else if (p.role === "smallFireRingSilver") {
+        p.sp.scale.setScalar(p.size * (0.74 + (1 - t * 0.15) * 0.65));
+        p.mat.color.setRGB(0.42, 0.41, 0.42);
+        p.mat.opacity = fadeIn * fadeOut * globalSmokeEndFade * 0.56;
+      } else if (p.role === "smallFireRingDark") {
+        p.sp.scale.setScalar(p.size * (0.74 + (1 - t * 0.15) * 0.65));
+        p.mat.color.setRGB(0.12, 0.11, 0.12);
+        p.mat.opacity = fadeIn * fadeOut * globalSmokeEndFade * 0.60;
+      } else if (p.role === "spiralDownFire") {
+        p.sp.scale.setScalar(p.size * (0.80 + Math.pow(t, 0.5) * 0.76));
+        p.mat.color.setRGB(1.0, Math.max(0.45, 0.40 + lifeGlow * 0.56), Math.max(0.10, 0.09 + lifeGlow * 0.22));
+        p.mat.opacity = fadeIn * fireExtinction * (0.86 + firePartsFade * 0.14);
+      } else if (p.role === "spiralDownSilver") {
+        p.sp.scale.setScalar(p.size * (0.78 + Math.pow(t, 0.5) * 0.82));
+        const [r, g, b] = this._applyFireTint(0.20, 0.20, 0.22, smokeFireTint * 0.75, 1.0, 0.46, 0.10);
+        p.mat.color.setRGB(r, g, b);
+        p.mat.opacity = fadeIn * fadeOut * globalSmokeEndFade * 0.84;
+      } else if (p.role === "spiralDownBlack") {
+        p.sp.scale.setScalar(p.size * (0.78 + Math.pow(t, 0.5) * 0.85));
+        const [r, g, b] = this._applyFireTint(0.08, 0.08, 0.09, smokeFireTint * 0.70, 0.98, 0.38, 0.07);
+        p.mat.color.setRGB(r, g, b);
+        p.mat.opacity = fadeIn * fadeOut * globalSmokeEndFade * 0.92;
+      } else if (p.role === "capSilver") {
+        p.sp.scale.setScalar(p.size * (0.84 + Math.pow(t, 0.5) * 0.88));
+        const [r, g, b] = this._applyFireTint(0.22, 0.22, 0.24, smokeFireTint * 0.80, 1.0, 0.48, 0.11);
+        p.mat.color.setRGB(r, g, b);
+        p.mat.opacity = fadeIn * fadeOut * globalSmokeEndFade * 0.88;
+      } else if (p.role === "capBlack") {
+        p.sp.scale.setScalar(p.size * (0.84 + Math.pow(t, 0.5) * 0.90));
+        const [r, g, b] = this._applyFireTint(0.08, 0.08, 0.09, smokeFireTint * 0.75, 1.0, 0.40, 0.08);
+        p.mat.color.setRGB(r, g, b);
+        p.mat.opacity = fadeIn * fadeOut * globalSmokeEndFade * 0.95;
+      }
+    }
+    if (this.simTime > 38) this.running = false;
+  }
+}
+
+
     function explodeNuclearMissile(point,fromTeam='player'){
         const ground=new THREE.Vector3(point.x,getTerrainHeight(point.x,point.z),point.z);
         playSound('nuclearExplosion',1.0);playSound('explosion',1.0);
-        if(nuclearTargetMarker) nuclearTargetMarker.visible=false;
-        // A separate effect instance per missile prevents either team's blast from moving/resetting the other.
+        shakeTimer=Math.max(shakeTimer,92);shakeIntensity=Math.max(shakeIntensity,.34);
+        startNuclearWorldShake(ground);
+        if(nuclearTargetMarker)nuclearTargetMarker.visible=false;
         const blastHitSet=new Set();
-        const blastEffect=new NuclearDetonationEffect({
-            scene,camera,controls:typeof controls!=='undefined'?controls:null,maxParticles:620,
-            onFlashStart:(origin,owner)=>{shakeTimer=Math.max(shakeTimer,92);shakeIntensity=Math.max(shakeIntensity,.34);startNuclearWorldShake(ground);applyNuclearBlastDamage(origin,owner,8,blastHitSet);if(typeof addUnifiedFireParticle==='function'){addUnifiedFireParticle(ground.clone().add(new THREE.Vector3(0,1.1,0)),2.8,64);addUnifiedFireParticle(ground.clone().add(new THREE.Vector3(2.2,.8,-1.4)),1.8,46);}},
-            onBlastExpand:(origin,owner,radius)=>applyNuclearBlastDamage(origin,owner,radius,blastHitSet)
-        });
-        blastEffect.trigger(ground,fromTeam);
+        // New mushroom-cloud effect replaces the previous nuclear impact visual.
+        // Use the original NuclearBlastEffect settings without reducing or overriding its particles.
+        const blastEffect=new NuclearBlastEffect({ scene, origin:ground });
+        blastEffect.owner=fromTeam;
+        blastEffect.blastHitSet=blastHitSet;
+        blastEffect.lastDamageRadius=0;
+        blastEffect.trigger(ground);
         activeNuclearDetonationEffects.push(blastEffect);
     }
     function updateNuclearSystem(now){
@@ -11015,13 +11651,14 @@ function startGame(){openBattleSetup();}
         if(hud)hud.style.display=(playerReady||enemyReady)?'block':'none';
         for(const c of [...activeNuclearConstructions]){
             const b=c.builder;
-            if(!b||b.isDestroyed){removeConstructionProgressOverlay(c);if(c.build.mesh.parent)scene.remove(c.build.mesh);activeNuclearConstructions=activeNuclearConstructions.filter(x=>x!==c);continue;}
+            if(!b||b.isDestroyed){removeConstructionProgressOverlay(c);disposeNuclearSiloVisual(c.build);activeNuclearConstructions=activeNuclearConstructions.filter(x=>x!==c);continue;}
             if(!c.started){updateConstructionProgressOverlay(c,0,'NUCLEAR SILO');if(b.mesh.position.distanceTo(c.workPoint)<4){c.started=true;c.startedAt=now;b.isBuilding=true;b.target=null;}continue;}
             const p=Math.min(1,(now-c.startedAt)/60000);c.build.progress=p;playConstructionStartOnce(c,p);
             c.build.mesh.scale.setScalar((.18+.82*p)*.62);c.build.mesh.position.y=getTerrainHeight(c.point.x,c.point.z);
             updateConstructionProgressOverlay(c,p,'NUCLEAR SILO');
             if(p>=1){
                 c.build.done=true;c.build.ghost=false;c.build.mesh.scale.setScalar(.62);c.build.launchReadyAt=Date.now()+150000;c.build.progress=1;
+                if(c.build.launchEffect&&c.build.launchEffect.parkedMissile){c.build.launchEffect.parkedMissile.visible=true;c.build.launchEffect.parkedMissile.position.set(c.build.mesh.position.x,getTerrainHeight(c.point.x,c.point.z)-8.4,c.build.mesh.position.z);}
                 c.build.mesh.traverse(o=>{if(o.material){o.material.opacity=1;o.material.transparent=false;o.material.depthWrite=true;o.material.needsUpdate=true;}});
                 nuclearSilos.push(c.build);lowerGroundForStructure(c.point.x,c.point.z,'nuclear');removeConstructionProgressOverlay(c);finishBuilderConstructionRetreat({builder:b,build:c.build,point:c.point});playConstructionCompleteOnce(c.build,.95);
                 activeNuclearConstructions=activeNuclearConstructions.filter(x=>x!==c);
@@ -11029,64 +11666,14 @@ function startGame(){openBattleSetup();}
                 else showFloatingMsg('Enemy nuclear silo construction completed');
             }
         }
-        for(const m of [...nuclearMissilesInFlight]){
-            const dt=Math.min(.06,Math.max(.001,(now-(m.lastUpdate||now))/1000));m.lastUpdate=now;
-            let velocity;
-            if(m.phase==='ascent'){
-                // صعود عمودي حقيقي إلى أعلى؛ لا يتجه نحو الهدف أثناء مرحلة الصعود.
-                m.mesh.position.y+=m.speed*dt;
-                velocity=new THREE.Vector3(0,1,0);
-                if(m.mesh.position.y>=m.altitude){
-                    m.phase='offscreen';m.offscreenAt=now;m.mesh.visible=false;
-                    showFloatingMsg('☢ الصاروخ خرج من مجال الكاميرا');
-                }
-            }else if(m.phase==='offscreen'){
-                // انتقال قصير خارج مجال الرؤية ثم ظهور فوق الهدف مباشرة، بلا رحلة أفقية مرئية.
-                if(now-m.offscreenAt>=1550){
-                    m.mesh.position.set(m.target.x,m.target.y+560,m.target.z);
-                    m.mesh.visible=true;m.phase='descent';m.trailAt=0;
-                    showFloatingMsg('☢ الرأس النووي يهبط عمودياً على الهدف');
-                }
-                continue;
-            }else{
-                const remaining=Math.max(0,m.mesh.position.y-m.target.y);
-                if(remaining<Math.max(3,m.speed*dt*1.35)){
-                    explodeNuclearMissile(m.target,m.owner||'player');
-                    if(nuclearTargetMarker) nuclearTargetMarker.visible=false;
-                    scene.remove(m.mesh);m.mesh.traverse(o=>{if(o.geometry)o.geometry.dispose();if(o.material){(Array.isArray(o.material)?o.material:[o.material]).forEach(x=>x.dispose());}});
-                    nuclearMissilesInFlight=nuclearMissilesInFlight.filter(x=>x!==m);continue;
-                }
-                m.mesh.position.y-=m.speed*dt;
-                velocity=new THREE.Vector3(0,-1,0);
-            }
-            const rocketExhaust=m.mesh.getObjectByName('nuclearRocketExhaust');
-            if(rocketExhaust){const flicker=1+Math.sin(now*.045)*.10+Math.sin(now*.083)*.055;rocketExhaust.scale.set(flicker,1+Math.sin(now*.06)*.12,flicker);rocketExhaust.rotation.z=Math.sin(now*.028)*.035;}
-            m.mesh.quaternion.slerp(new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0,1,0),velocity),.24);
-            if(now-(m.trailAt||0)>(m.phase==='ascent'?75:155)){
-                m.trailAt=now;const p=m.mesh.position.clone().add(new THREE.Vector3(0,-7,0));
-                if(m.phase==='ascent'){
-                    // Compact white-grey smoke puffs spiral tightly around one another, forming a connected rising helix.
-                    const spin=now*.012;
-                    for(let q=0;q<3;q++){
-                        const a=spin+q*(Math.PI*2/3),radius=0.72+q*.10;
-                        const puff=p.clone();puff.x+=Math.cos(a)*radius;puff.z+=Math.sin(a)*radius;puff.y+=q*.42;
-                        addSmokeParticle(puff,q===1?0xf0f0eb:0xd4d7d5,.78+Math.random()*.38,{life:76+Math.random()*22,vy:.095+Math.random()*.035,driftX:Math.cos(a)*.012,driftZ:Math.sin(a)*.012});
-                    }
-                    spawnNuclearFire(p,3,true);
-                }else if(m.phase==='descent'){
-                    addSmokeParticle(p,0x77716a,1.55+Math.random()*.8,{life:74,vy:.085});
-                    if(Math.random()>.35)spawnNuclearFire(p,2,false);
-                }
-            }
-        }
         if(selectedNuclearSilo)updateNuclearPanel();
         nuclearSilos.forEach(silo=>{
             if(!silo.done||silo.isDestroyed)return;
             const ready=Date.now()>=silo.launchReadyAt;
-            if(ready&&!silo.rocketLoaded){const rocket=silo.mesh.getObjectByName('nuclearSiloRocket');if(rocket)rocket.visible=true;silo.rocketLoaded=true;}
-            if(ready&&silo.rocketLoaded&&Date.now()-(silo.lastReadySmokeAt||0)>620){
-                silo.lastReadySmokeAt=Date.now();const rp=silo.mesh.position.clone();rp.y+=16.5;rp.x+=(Math.random()-.5)*1.5;rp.z+=(Math.random()-.5)*1.5;
-                addSmokeParticle(rp,0x66696a,1.0+Math.random()*.7,{life:55,vy:.10,driftX:(Math.random()-.5)*.035,driftZ:(Math.random()-.5)*.035});
+            if(ready&&!silo.rocketLoaded){if(silo.launchEffect&&silo.launchEffect.parkedMissile){silo.launchEffect.parkedMissile.visible=true;silo.launchEffect.parkedMissile.position.set(silo.mesh.position.x,getTerrainHeight(silo.mesh.position.x,silo.mesh.position.z)-8.4,silo.mesh.position.z);}silo.rocketLoaded=true;}
+            if(ready&&silo.rocketLoaded&&Date.now()-(silo.lastReadySmokeAt||0)>900){
+                silo.lastReadySmokeAt=Date.now();const rp=silo.mesh.position.clone();rp.y+=7.5;rp.x+=(Math.random()-.5)*1.1;rp.z+=(Math.random()-.5)*1.1;
+                addSmokeParticle(rp,0x66696a,.7+Math.random()*.45,{life:45,vy:.08,driftX:(Math.random()-.5)*.025,driftZ:(Math.random()-.5)*.025});
             }
             if(silo.redBeacons){const pulse=(Math.sin(now*.006)+1)*.5;silo.redBeacons.forEach(b=>{b.mesh.material.emissiveIntensity=.18+pulse*2.3;b.light.intensity=pulse*2.1;});}
             const flag=silo.mesh.getObjectByName('nuclearTeamFlag');
@@ -13047,7 +13634,7 @@ function createArmyFactory(x,z,ghost=false){
                     const valid=isBuildingPlacementValid(p,'nuclear',0,'player').valid;
                     const builder=selectedTank&&getUnitKind(selectedTank)==='builder'&&!selectedTank.isDestroyed?selectedTank:null;
                     if(!valid){showFloatingMsg('Cannot place nuclear silo here: choose flat, empty ground');return;}
-                    if(builder)startNuclearSiloConstruction(builder,p);else{nuclearBuildMode=false;if(nuclearBuildGhost?.mesh)scene.remove(nuclearBuildGhost.mesh);nuclearBuildGhost=null;showFloatingMsg('Select the construction dozer first');}
+                    if(builder)startNuclearSiloConstruction(builder,p);else{nuclearBuildMode=false;if(nuclearBuildGhost)disposeNuclearSiloVisual(nuclearBuildGhost);nuclearBuildGhost=null;showFloatingMsg('Select the construction dozer first');}
                 }
                 return;
             }
@@ -14738,7 +15325,7 @@ function createArmyFactory(x,z,ghost=false){
         [...(constructedBarracks||[])].forEach(b=>updateStructureBar(b,11));
         [...(constructedArtillery||[])].forEach(a=>updateStructureBar(a,8));
         [...(oilRigs||[])].forEach(r=>updateStructureBar(r,8));
-        [...(nuclearSilos||[])].forEach(n=>updateStructureBar(n,25));
+        [...(nuclearSilos||[])].forEach(n=>updateStructureBar(n,10));
 
         const worldProgress = document.getElementById('factory-world-progress');
         if (worldProgress) {
@@ -16194,11 +16781,12 @@ function createArmyFactory(x,z,ghost=false){
         if (nuclearTargetMode && nuclearTargetMarker && nuclearTargetMarker.visible) {
             revealers.push({x:nuclearTargetMarker.position.x,z:nuclearTargetMarker.position.z,r:180});
         }
-        if (Array.isArray(nuclearMissilesInFlight)) {
-            nuclearMissilesInFlight.forEach(m => { if (m && m.target) revealers.push({x:m.target.x,z:m.target.z,r:180}); });
-        }
         if (nuclearDetonationEffect && nuclearDetonationEffect.running && nuclearDetonationEffect.origin) {
             revealers.push({x:nuclearDetonationEffect.origin.x,z:nuclearDetonationEffect.origin.z,r:180});
+        }
+        // While choosing the nuclear strike point, temporarily reveal that area.
+        if (nuclearTargetMode && nuclearTargetMarker && nuclearTargetMarker.visible) {
+            revealers.push({x:nuclearTargetMarker.position.x,z:nuclearTargetMarker.position.z,r:180});
         }
         // Reveal every simultaneous blast independently, regardless of which team launched it.
         if (Array.isArray(activeNuclearDetonationEffects)) {
@@ -16344,6 +16932,9 @@ function createArmyFactory(x,z,ghost=false){
         (nuclearSilos || []).filter(n => n && n.owner === 'enemy').forEach(n => setEnemyStructureVisibility(n, 72));
     }
 
+    let lastWarFogUpdate = 0;
+    let lastBattlefieldShadowRefresh = 0;
+
     function animate(now) {
         requestAnimationFrame(animate);
         performanceFrame++;
@@ -16395,16 +16986,33 @@ function createArmyFactory(x,z,ghost=false){
         });
 
         updateNuclearWorldShake(now);
+        if(nuclearTargetMarker&&nuclearTargetMarker.visible){
+            const pulse=1+Math.sin(now*.006)*.045;
+            nuclearTargetMarker.scale.setScalar(pulse);
+            if(nuclearTargetMarker.userData.outerRing)nuclearTargetMarker.userData.outerRing.rotation.z+=realDt*.00022;
+            if(nuclearTargetMarker.userData.innerRing)nuclearTargetMarker.userData.innerRing.rotation.z-=realDt*.00032;
+            if(nuclearTargetMarker.userData.iconSprite)nuclearTargetMarker.userData.iconSprite.material.opacity=.78+Math.sin(now*.008)*.2;
+        }
         checkBattleElimination(now);
         updateNuclearSystem(now);
         if(nuclearDetonationEffect) nuclearDetonationEffect.update(realDt / 1000);
+        for(const silo of (nuclearSilos||[])){if(silo&&silo.launchEffect)silo.launchEffect.update(realDt/1000);}
         for(let i=activeNuclearDetonationEffects.length-1;i>=0;i--){
             const effect=activeNuclearDetonationEffects[i];
             effect.update(realDt/1000);
-            if(!effect.running && effect.simTime>26){effect.dispose();activeNuclearDetonationEffects.splice(i,1);}
+            // Expand the damage front smoothly while the new visual forms the mushroom cloud.
+            if(effect.blastHitSet){
+                const t=Math.max(0,effect.simTime);
+                const radius=t<0.35?8:(t<0.8?14:14+96*Math.min(1,(t-0.8)/4.2));
+                if(radius>effect.lastDamageRadius){
+                    applyNuclearBlastDamage(effect.origin,effect.owner,radius,effect.blastHitSet);
+                    effect.lastDamageRadius=radius;
+                }
+            }
+            if(!effect.running && effect.simTime>38){effect.dispose();activeNuclearDetonationEffects.splice(i,1);}
         }
-        updateWarFogOfWar(now);
-        refreshBattlefieldShadows();
+        if (now - lastWarFogUpdate >= 110) { updateWarFogOfWar(now); lastWarFogUpdate = now; }
+        if (now - lastBattlefieldShadowRefresh >= 350) { refreshBattlefieldShadows(); lastBattlefieldShadowRefresh = now; }
         renderer.render(scene, camera);
     }
 
